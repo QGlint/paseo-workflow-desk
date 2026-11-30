@@ -1,0 +1,7 @@
+{
+  "id": "eda-workflow",
+  "name": "工作流与 EDA",
+  "description": "在当前工作区编辑和运行 Codex 工作流，追踪 EDA 作业并积累知识。",
+  "requirements": { "paseo": "0.17.1" },
+  "build": [["node", "build-assets.mjs"]]
+}
