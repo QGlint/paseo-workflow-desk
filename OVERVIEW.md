@@ -1,3 +1,3 @@
-Workflow Desk adds a visual workflow panel to a Paseo workspace. Build templates from Codex agents, local commands, external jobs, and review gates. Switch among runs and see their sessions, logs, receipts, and evidence in the same panel.
+Workflow Desk adds a run board, template canvas, and knowledge library to a Paseo workspace. Build templates from Codex agents, local commands, external jobs, and review gates. Open a run card to see its sessions, logs, receipts, and evidence. Projects can opt ordinary chats into their own templates and a single callback for a batch of jobs.
 
 Requires Paseo 0.18.1 or 0.18.2 and an available native Codex provider. Command execution profiles are configured on the daemon. Supervisors can submit structured receipts when an external job ends. Workflow and knowledge records are stored on the daemon. Agent prompts, selected knowledge, and evidence read by an agent are available to its configured provider.

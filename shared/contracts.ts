@@ -86,6 +86,7 @@ export const runSchema = z.object({
   modeId: z.string().optional(),
   thinkingOptionId: z.string().optional(),
   template: templateSchema,
+  requestedInputs: z.array(z.string()).default([]),
   context: z.object({ revision: z.string().nullable(), instructionsFingerprint: z.string().optional(), inputFingerprint: z.string(), inputs: z.array(z.object({ path: z.string(), sha256: z.string() })) }).optional(),
   commandProfiles: z.record(z.string(), commandProfileSchema).default({}),
   parallelism: z.number().int().min(1).max(16).default(2),
@@ -106,14 +107,17 @@ export const receiptSchema = z.object({
   firstFailure: z.string().max(512).optional(),
   resultSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   executionHost: z.string().max(256).optional(),
+  pid: z.number().int().positive().optional(),
+  startedAt: z.iso.datetime().optional(),
 });
+export const externalProgressSchema = receiptSchema.pick({ pid: true, executionHost: true, startedAt: true }).required();
 export const jobSchema = z.object({
   id: uuid, runId: uuid, nodeId: id, attempt: z.number().int().positive(),
   type: z.enum(["command", "external"]), tool: z.string(),
   status: z.enum(["starting", "running", "waiting", "completed", "failed", "canceled", "timed_out", "review"]),
   startedAt: z.string(), finishedAt: z.string().optional(),
   pid: z.number().int().positive().optional(), executionHost: z.string().optional(),
-  receipt: receiptSchema.optional(), digest: z.string().optional(), directory: z.string(), receiptFile: z.string().optional(),
+  receipt: receiptSchema.optional(), digest: z.string().optional(), directory: z.string(), receiptFile: z.string().optional(), progressFile: z.string().optional(),
 });
 export const nodeIdentity = z.object({ workspaceId: id, runId: uuid, nodeId: id, attempt: z.number().int().positive() });
 export const nodeMetadataKey = "workflow-desk.node";
@@ -121,7 +125,7 @@ export const nodeMetadataKey = "workflow-desk.node";
 export const workspaceState = defineRpc({
   name: "workspace.state", input: scope,
   output: z.object({
-    templates: z.array(templateSchema), runs: z.array(runSchema), jobs: z.array(jobSchema),
+    templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
     parents: z.array(z.object({ id, title: z.string(), provider: z.string() })),
   }),
 });
@@ -135,7 +139,7 @@ export const saveTemplate = defineRpc({
 });
 export const startRun = defineRpc({
   name: "run.start",
-  input: scope.extend({ runId: uuid, templateId: uuid, revision: z.number().int().positive(), parentId: id }),
+  input: scope.extend({ runId: uuid, templateId: uuid, revision: z.number().int().positive(), parentId: id, inputs: z.array(z.string().min(1).max(512)).max(32).optional() }),
   output: runSchema,
 });
 export const controlRun = defineRpc({

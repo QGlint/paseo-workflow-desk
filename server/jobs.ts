@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { watch, type FSWatcher } from "node:fs";
 import { mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { jobSchema, receiptSchema, type ExecutionSettings, type Job, type Receipt } from "../shared/contracts.ts";
+import { externalProgressSchema, jobSchema, receiptSchema, type ExecutionSettings, type Job, type Receipt } from "../shared/contracts.ts";
 import { evidencePath } from "./context.ts";
 import { documentPath, isMissing, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
 
@@ -45,7 +45,8 @@ export class Jobs {
     settled: () => void) {
     const directory = join(scope.directory, "job-output", identity.id);
     const job: Job = { ...identity, directory, startedAt: new Date().toISOString(), status: config ? "starting" : "waiting",
-      receiptFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.json`) : undefined };
+      receiptFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.json`) : undefined,
+      progressFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.progress.json`) : undefined };
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await this.put(scope, job);
     if (!config) return;
@@ -129,7 +130,7 @@ export class Jobs {
         : input;
       const digest = createHash("sha256").update(JSON.stringify(outcome)).digest("hex");
       if (job.digest === digest) return job;
-      if (job.status !== "waiting") throw new Error("已有终态收据或作业已取消，不能覆盖。");
+      if (job.status !== "waiting" && job.status !== "running") throw new Error("已有终态收据或作业已取消，不能覆盖。");
       let receipt = input;
       try {
         receipt = {
@@ -142,7 +143,8 @@ export class Jobs {
       }
       const status = receipt.gate === "unknown" ? "review"
         : receipt.gate === "pass" && receipt.exitCode === 0 && !receipt.signal ? "completed" : "failed";
-      const result: Job = { ...job, receipt, digest, status, executionHost: receipt.executionHost, finishedAt: new Date().toISOString() };
+      const result: Job = { ...job, receipt, digest, status, pid: receipt.pid ?? job.pid, executionHost: receipt.executionHost ?? job.executionHost,
+        startedAt: receipt.startedAt ?? job.startedAt, finishedAt: new Date().toISOString() };
       await this.put(scope, result);
       return result;
     });
@@ -187,12 +189,25 @@ export class Jobs {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (this.inboxes.has(directory)) return;
     const processReceipt = async (name: string) => {
-      if (!/^[a-f0-9-]{36}\.json$/i.test(name)) return;
+      const match = /^([a-f0-9-]{36})(\.progress)?\.json$/i.exec(name);
+      if (!match) return;
+      const [, id, progress] = match;
       const path = join(directory, name);
       try {
-        const job = await this.submit(scope, name.slice(0, -5), receiptSchema.parse(JSON.parse(await readFile(path, "utf8"))));
+        const input = JSON.parse(await readFile(path, "utf8"));
+        if (progress) {
+          const process = externalProgressSchema.parse(input);
+          await this.serialize(id, async () => {
+            const job = await this.get(scope, id);
+            if (!job || job.type !== "external") throw new Error("未登记此工作区的外部作业。");
+            if (job.status !== "waiting") return;
+            await this.put(scope, { ...job, ...process, status: "running" });
+          });
+        } else {
+          const job = await this.submit(scope, id, receiptSchema.parse(input));
+          submitted(job);
+        }
         await unlink(path);
-        submitted(job);
       } catch (error) {
         if (!isMissing(error)) console.error("workflow-desk: external receipt left for review", name, error);
       }

@@ -18,7 +18,7 @@ export async function evidencePath(cwd: string, input: string): Promise<string> 
   return path;
 }
 
-async function git(cwd: string, args: string[]) {
+export async function git(cwd: string, args: string[]) {
   try {
     return (await execute("git", ["-C", cwd, ...args], { timeout: 5000 })).stdout.trim() || null;
   } catch {

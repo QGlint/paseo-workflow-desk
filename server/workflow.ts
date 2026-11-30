@@ -4,7 +4,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import {
   nodeIdentity, nodeMetadataKey, runSchema, templateSchema,
-  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode,
+  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode, type Template,
 } from "../shared/contracts.ts";
 import type { Jobs } from "./jobs.ts";
 import { evidencePath, freeze } from "./context.ts";
@@ -100,16 +100,17 @@ export class Workflows {
     this.changed(scope.id);
   }
 
-  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string }, settings: ExecutionSettings) {
+  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string; inputs?: string[] }, settings: ExecutionSettings, projectTemplate?: Template) {
     const key = documentPath(scope, "runs", options.runId);
+    const requestedInputs = [...new Set(options.inputs ?? [])];
     const run = await this.serialize(key, async () => {
       const existing = await this.getRun(scope, options.runId);
       if (existing) {
         if (existing.parentId !== options.parentId || existing.template.id !== options.templateId
-          || existing.template.revision !== options.revision) throw new Error("运行请求 ID 已绑定到另一份请求。");
+          || existing.template.revision !== options.revision || JSON.stringify(existing.requestedInputs) !== JSON.stringify(requestedInputs)) throw new Error("运行请求 ID 已绑定到另一份请求。");
         return existing;
       }
-      const template = await readDocument(documentPath(scope, "templates", options.templateId), templateSchema);
+      const template = projectTemplate ?? await readDocument(documentPath(scope, "templates", options.templateId), templateSchema);
       if (!template || template.revision !== options.revision) throw new Error("模板版本已变化，请重新选择模板。");
       validateRunnableGraph(template.graph);
       const commandProfiles = Object.fromEntries(template.graph.nodes.flatMap((node) => {
@@ -121,7 +122,9 @@ export class Workflows {
         }
         return [[name, profile]];
       }));
-      const context = await freeze(scope.cwd, template.graph);
+      const inputs = [...new Set([...(template.graph.inputs ?? []), ...requestedInputs])];
+      if (inputs.length > 32) throw new Error("一轮最多可冻结 32 个输入文件。");
+      const context = await freeze(scope.cwd, { ...template.graph, inputs });
       const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
       if (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider)) {
         throw new Error("请选择当前工作区的 Codex 父 Agent。");
@@ -132,7 +135,7 @@ export class Workflows {
       const newRun: Run = {
         id: options.runId, parentId: agent.id, provider, modeId: agent.currentModeId ?? undefined,
         thinkingOptionId: agent.thinkingOptionId ?? undefined, template, status: "running", createdAt: timestamp, updatedAt: timestamp,
-        context, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
+        context, requestedInputs, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
         nodes: executionGraph(template.graph).nodes.map((node) => ({ id: node.id, status: "pending", attempts: [], evidence: [] })),
       };
       await this.putRun(scope, newRun);
@@ -388,6 +391,13 @@ export class Workflows {
         }, node.kind === "external" ? null : { profile: run.commandProfiles[node.data.command!],
           args: (node.data.args ?? []).filter(Boolean), evidence: (node.data.evidence ?? []).filter(Boolean), timeoutSeconds: node.data.timeoutSeconds },
         () => this.queuePump(scope, paseo, run.id));
+        if (node.kind === "external") {
+          const job = await this.jobs.get(scope, attempt.jobId!);
+          if (job?.receiptFile) await saveDocument(join(job.directory, "handoff.json"), {
+            version: 1, cwd: scope.cwd, runId: run.id, jobId: job.id, nodeId: node.id, receiptFile: job.receiptFile,
+            progressFile: job.progressFile, context: run.context,
+          });
+        }
       }
       state.status = "running";
     } catch (error) {

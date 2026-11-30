@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile, readFile, rename } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -10,7 +11,9 @@ import { graphSchema, receiptSchema, type GraphNode, type Graph, type Receipt } 
 import { executionGraph, feedbackFor, validateRunnableGraph } from "../server/graph.ts";
 import { Jobs } from "../server/jobs.ts";
 import { WorkspaceKnowledge } from "../server/knowledge.ts";
-import { type WorkspaceScope } from "../server/storage.ts";
+import { ProjectBatches } from "../server/project-batches.ts";
+import { projectProfile } from "../server/projects.ts";
+import { saveDocument, type WorkspaceScope } from "../server/storage.ts";
 import { Workflows } from "../server/workflow.ts";
 
 const node = (id: string, kind: string, data: Partial<GraphNode["data"]> = {}): GraphNode => ({ id, kind, data: { label: id, ...data } });
@@ -78,6 +81,11 @@ test("parallel command and external job join, approval, mirrored receipt, and re
   assert.ok(command.pid);
   const remote = active.find((job) => job.type === "external")!;
   assert.equal(remote.status, "waiting");
+  const handoff = JSON.parse(await readFile(join(remote.directory, "handoff.json"), "utf8"));
+  assert.equal(handoff.receiptFile, remote.receiptFile);
+  await saveDocument(handoff.progressFile, { pid: process.pid, executionHost: "test-supervisor", startedAt: new Date().toISOString() });
+  const running = await check(() => jobs.get(scope, remote.id), (item) => item?.status === "running");
+  assert.equal(running?.pid, process.pid);
   assert.equal(notifications.length, 0);
   const receipt = receiptSchema.parse({ exitCode: 0, gate: "pass", summary: "verified" });
   await writeFile(remote.receiptFile! + ".tmp", JSON.stringify(receipt));
@@ -87,7 +95,9 @@ test("parallel command and external job join, approval, mirrored receipt, and re
   assert.equal(notifications.length, 1);
   assert.match(notifications[0], /pass=2 fail=0/);
   assert.match(await readFile(join(scope.directory, "summaries", args.runId + ".json"), "utf8"), /evidence\.txt/);
-  assert.equal((await jobs.submit(scope, remote.id, receipt)).status, "completed");
+  const finished = await jobs.submit(scope, remote.id, receipt);
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.pid, process.pid);
   const restarted = new Workflows(jobs, () => {});
   t.after(() => restarted.stop());
   await restarted.recover(scope, paseo, args.runId);
@@ -184,4 +194,59 @@ test("declared receipt fingerprint deduplicates mirrored results and rejects cha
   const mirror = await jobs.submit(scope, id, { ...original, summary: "mirror copy" });
   assert.deepEqual(JSON.parse(JSON.stringify(first)), JSON.parse(JSON.stringify(mirror)));
   await assert.rejects(() => jobs.submit(scope, id, { ...original, gate: "fail" }), /不能覆盖/);
+});
+
+test("ordinary chat batches wait for all members, reject other recipients, and resume without duplicate callbacks", async (t) => {
+  const { scope, paseo, notifications } = await setup(t);
+  const first = new ProjectBatches();
+  const resumed = new ProjectBatches();
+  t.after(() => Promise.all([first.stop(), resumed.stop()]));
+  await writeFile(join(scope.cwd, "config.txt"), "xc7");
+  const input = { batchId: randomUUID(), label: "Independent", configuration: "xc7", members: ["rtl", "simulation"], inputs: ["config.txt"] };
+  const batch = await first.create(scope, "parent", "policy", "reports", input);
+  assert.deepEqual(await first.create(scope, "parent", "policy", "reports", input), batch);
+  await assert.rejects(first.create(scope, "other", "policy", "reports", input), /已绑定/);
+  await assert.rejects(first.status(scope, "other", input.batchId), /没有这个轮次/);
+  await saveDocument(batch.members[0].receiptFile, { exitCode: 0, gate: "pass", summary: "rtl", evidence: ["config.txt"] });
+  await first.scan(scope, paseo);
+  assert.equal(notifications.length, 0);
+  await first.stop();
+  await saveDocument(batch.members[1].receiptFile, { exitCode: 7, gate: "fail", summary: "sim", evidence: ["config.txt"], firstFailure: "config.txt" });
+  await Promise.all([resumed.scan(scope, paseo), resumed.scan(scope, paseo)]);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].split("\n").length, 3);
+  assert.equal(notifications[0].split("\n")[2], batch.summaryFile);
+  const result = await resumed.status(scope, "parent", input.batchId);
+  assert.equal(result.batch.status, "sent");
+  assert.deepEqual(result.summary, { batchId: input.batchId, passed: 1, failed: 1, unknown: 0, firstFailure: "config.txt" });
+  await resumed.scan(scope, paseo);
+  assert.equal(notifications.length, 1);
+});
+
+test("linked worktrees inherit project policy and template inputs freeze independently of saved templates", async (t) => {
+  const { scope, engine, paseo } = await setup(t);
+  const git = (...args: string[]) => execFileSync("git", ["-C", scope.cwd, ...args], { stdio: "ignore" });
+  git("init", "-q");
+  await writeFile(join(scope.cwd, "bundle.tar"), "candidate");
+  git("add", "bundle.tar");
+  git("-c", "user.name=Test", "-c", "user.email=local@example.invalid", "commit", "-qm", "candidate");
+  const checkout = join(scope.cwd, "linked");
+  git("worktree", "add", "--detach", checkout);
+  const template = { id: randomUUID(), revision: 2,
+    graph: graph([node("start", "start"), node("approve", "approval"), node("end", "end")], [
+      link("start", "approve"), link("approve", "end"),
+    ]) };
+  await mkdir(join(scope.cwd, ".paseo"));
+  await writeFile(join(scope.cwd, ".paseo", "workflow-desk.json"), JSON.stringify({ version: 1, name: "Candidate", templates: [template] }));
+  const profile = await projectProfile(checkout);
+  assert.equal(profile?.root, scope.cwd);
+  assert.equal(profile?.templates[0].id, template.id);
+  assert.equal(await projectProfile(tmpdir()), null);
+  const linkedScope = { ...scope, cwd: checkout };
+  const options = { runId: randomUUID(), templateId: template.id, revision: 2, parentId: "parent", inputs: ["bundle.tar"] };
+  const run = await engine.start(linkedScope, paseo, options, { commands: {}, maxConcurrent: 1 }, profile?.templates[0]);
+  assert.equal(run.context?.inputs[0].path, "bundle.tar");
+  assert.equal((await engine.listTemplates(linkedScope)).length, 0);
+  await assert.rejects(engine.start(linkedScope, paseo, { ...options, inputs: [] }, { commands: {}, maxConcurrent: 1 }, template), /已绑定/);
+  await check(() => engine.getRun(linkedScope, run.id), (value) => value?.nodes.some((stage) => stage.status === "approval") ?? false);
 });
