@@ -1,0 +1,118 @@
+{
+  "id": "combined-gate",
+  "name": "Build and verify",
+  "mode": "mode1",
+  "nodes": [
+    {
+      "id": "start",
+      "kind": "start",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "label": "Start"
+      }
+    },
+    {
+      "id": "lint",
+      "kind": "command",
+      "position": {
+        "x": 180,
+        "y": 0
+      },
+      "data": {
+        "label": "Run local check",
+        "command": "check"
+      }
+    },
+    {
+      "id": "external",
+      "kind": "external",
+      "position": {
+        "x": 360,
+        "y": 0
+      },
+      "data": {
+        "label": "External verification"
+      }
+    },
+    {
+      "id": "join",
+      "kind": "join",
+      "position": {
+        "x": 0,
+        "y": 115
+      },
+      "data": {
+        "label": "Combined gate"
+      }
+    },
+    {
+      "id": "approval",
+      "kind": "approval",
+      "position": {
+        "x": 180,
+        "y": 115
+      },
+      "data": {
+        "label": "Approve result"
+      }
+    },
+    {
+      "id": "end",
+      "kind": "end",
+      "position": {
+        "x": 360,
+        "y": 115
+      },
+      "data": {
+        "label": "End"
+      }
+    }
+  ],
+  "lines": [
+    {
+      "id": "start-lint",
+      "source": "start",
+      "target": "lint",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    },
+    {
+      "id": "start-external",
+      "source": "start",
+      "target": "external",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    },
+    {
+      "id": "lint-join",
+      "source": "lint",
+      "target": "join",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    },
+    {
+      "id": "external-join",
+      "source": "external",
+      "target": "join",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    },
+    {
+      "id": "join-approval",
+      "source": "join",
+      "target": "approval",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    },
+    {
+      "id": "approval-end",
+      "source": "approval",
+      "target": "end",
+      "sourceHandle": "flow-out",
+      "targetHandle": "flow-in"
+    }
+  ]
+}

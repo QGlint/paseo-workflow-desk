@@ -1,0 +1,216 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { hostname } from "node:os";
+import { watch, type FSWatcher } from "node:fs";
+import { mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { jobSchema, receiptSchema, type ExecutionSettings, type Job, type Receipt } from "../shared/contracts.ts";
+import { evidencePath } from "./context.ts";
+import { documentPath, isMissing, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
+
+const liveStatuses = new Set(["starting", "running", "waiting"]);
+type RunningProcess = { child: ChildProcess; done: Promise<void>; stop(status: "canceled" | "timed_out"): void };
+
+export class Jobs {
+  private readonly processes = new Map<string, RunningProcess>();
+  private readonly operations = new Map<string, Promise<unknown>>();
+  private readonly inboxes = new Map<string, FSWatcher>();
+
+  private readonly onChange: (scope: WorkspaceScope) => void;
+
+  constructor(onChange: (scope: WorkspaceScope) => void) { this.onChange = onChange; }
+
+  private async serialize<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const current = (this.operations.get(id) ?? Promise.resolve()).catch(() => {}).then(action);
+    this.operations.set(id, current);
+    try { return await current; }
+    finally { if (this.operations.get(id) === current) this.operations.delete(id); }
+  }
+
+  list(scope: WorkspaceScope) {
+    return listDocuments(join(scope.directory, "jobs"), jobSchema);
+  }
+
+  get(scope: WorkspaceScope, id: string) {
+    return readDocument(documentPath(scope, "jobs", id), jobSchema);
+  }
+
+  private async put(scope: WorkspaceScope, job: Job) {
+    await saveDocument(documentPath(scope, "jobs", job.id), job);
+    this.onChange(scope);
+  }
+
+  async begin(scope: WorkspaceScope, identity: Pick<Job, "id" | "runId" | "nodeId" | "attempt" | "type" | "tool">,
+    config: { profile: ExecutionSettings["commands"][string]; args: string[]; evidence: string[]; timeoutSeconds?: number } | null,
+    settled: () => void) {
+    const directory = join(scope.directory, "job-output", identity.id);
+    const job: Job = { ...identity, directory, startedAt: new Date().toISOString(), status: config ? "starting" : "waiting",
+      receiptFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.json`) : undefined };
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await this.put(scope, job);
+    if (!config) return;
+    let output: Awaited<ReturnType<typeof open>> | undefined;
+    let errors: Awaited<ReturnType<typeof open>> | undefined;
+    let child: ChildProcess;
+    try {
+      if (!isAbsolute(config.profile.executable)) throw new Error("命令配置必须使用绝对可执行路径。");
+      output = await open(join(directory, "stdout.log"), "wx", 0o600);
+      errors = await open(join(directory, "stderr.log"), "wx", 0o600);
+      child = spawn(config.profile.executable, [...config.profile.args, ...config.args], {
+        cwd: scope.cwd,
+        stdio: ["ignore", output.fd, errors.fd],
+        env: { ...process.env, WORKFLOW_JOB_ID: job.id, WORKFLOW_JOB_DIRECTORY: directory },
+        detached: process.platform !== "win32",
+      });
+    } catch (error) {
+      await this.put(scope, { ...job, status: "failed", finishedAt: new Date().toISOString(),
+        receipt: { exitCode: null, gate: "fail", summary: String(error), evidence: [] } });
+      return;
+    } finally {
+      void output?.close().catch(() => {});
+      void errors?.close().catch(() => {});
+    }
+
+    let requested: "canceled" | "timed_out" | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let spawnError = "";
+    const kill = (signal: NodeJS.Signals) => {
+      if (!child.pid || child.exitCode !== null || child.signalCode) return;
+      try {
+        if (process.platform === "win32") child.kill(signal);
+        else process.kill(-child.pid, signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") console.error("workflow-desk: process signal failed", error);
+      }
+    };
+    const stop = (status: "canceled" | "timed_out") => {
+      if (requested) return;
+      requested = status;
+      kill("SIGTERM");
+      killTimer = setTimeout(() => kill("SIGKILL"), 1500);
+    };
+    const timeout = config.timeoutSeconds ? setTimeout(() => stop("timed_out"), config.timeoutSeconds * 1000) : undefined;
+    child.on("error", (error) => { spawnError = error.message; });
+    const completion = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+      child.once("close", (code, signal) => resolve([code, signal]));
+    });
+    job.status = "running";
+    job.pid = child.pid;
+    job.executionHost = hostname();
+    const published = this.put(scope, job);
+    const done = completion.then(async ([code, signal]) => {
+      clearTimeout(timeout);
+      clearTimeout(killTimer);
+      await published.catch(() => {});
+      const evidence = await Promise.all(config.evidence.map((path) => evidencePath(scope.cwd, path).catch(() => null)));
+      const missing = config.evidence.find((_, index) => evidence[index] === null);
+      const gate = !requested && code === 0 && !missing ? "pass" : "fail";
+      const receipt: Receipt = {
+        exitCode: code, signal: signal ?? undefined, gate,
+        summary: spawnError || (missing ? `缺少证据：${missing}` : `退出码 ${code ?? signal ?? "未知"}`),
+        evidence: evidence.filter((path): path is string => path !== null),
+      };
+      await this.put(scope, { ...job, receipt, finishedAt: new Date().toISOString(),
+        status: requested ?? (gate === "pass" ? "completed" : "failed") });
+    }).catch((error) => console.error("workflow-desk: job settlement failed", error)).finally(() => {
+      this.processes.delete(job.id);
+      settled();
+    });
+    this.processes.set(job.id, { child, stop, done });
+    await published.catch((error) => { stop("canceled"); throw error; });
+  }
+
+  async submit(scope: WorkspaceScope, id: string, input: Receipt) {
+    return this.serialize(id, async () => {
+      const job = await this.get(scope, id);
+      if (!job || job.type !== "external") throw new Error("未登记此工作区的外部作业。");
+      const outcome = input.resultSha256
+        ? [input.exitCode, input.signal ?? null, input.gate, input.resultSha256.toLowerCase()]
+        : input;
+      const digest = createHash("sha256").update(JSON.stringify(outcome)).digest("hex");
+      if (job.digest === digest) return job;
+      if (job.status !== "waiting") throw new Error("已有终态收据或作业已取消，不能覆盖。");
+      let receipt = input;
+      try {
+        receipt = {
+          ...input,
+          evidence: await Promise.all(input.evidence.map((path) => evidencePath(scope.cwd, path))),
+          firstFailure: input.firstFailure ? await evidencePath(scope.cwd, input.firstFailure) : undefined,
+        };
+      } catch (error) {
+        receipt = { ...input, gate: "unknown", summary: String(error).slice(0, 4000) };
+      }
+      const status = receipt.gate === "unknown" ? "review"
+        : receipt.gate === "pass" && receipt.exitCode === 0 && !receipt.signal ? "completed" : "failed";
+      const result: Job = { ...job, receipt, digest, status, executionHost: receipt.executionHost, finishedAt: new Date().toISOString() };
+      await this.put(scope, result);
+      return result;
+    });
+  }
+
+  async cancel(scope: WorkspaceScope, id: string) {
+    const job = await this.get(scope, id);
+    if (!job) throw new Error("当前工作区没有该作业。");
+    if (!liveStatuses.has(job.status)) return job;
+    const process = this.processes.get(id);
+    if (process) {
+      process.stop("canceled");
+      await process.done;
+      return (await this.get(scope, id))!;
+    }
+    if (job.type === "external") throw new Error("请在 supervisor 确认作业退出后提交收据。");
+    throw new Error("原执行器已离线，请在作业主机核对进程。");
+  }
+
+  async recover(scope: WorkspaceScope, id: string) {
+    const job = await this.get(scope, id);
+    if (job?.type === "command" && liveStatuses.has(job.status) && !this.processes.has(id)) {
+      await this.put(scope, { ...job, status: "review" });
+    }
+  }
+
+  async read(scope: WorkspaceScope, id: string, file: "stdout.log" | "stderr.log", offset: number) {
+    const job = await this.get(scope, id);
+    if (!job) throw new Error("当前工作区没有该作业。");
+    const stream = await open(join(scope.directory, "job-output", job.id, file), "r");
+    try {
+      const buffer = Buffer.alloc(16 * 1024);
+      const { bytesRead } = await stream.read(buffer, 0, buffer.length, offset);
+      return { text: buffer.subarray(0, bytesRead).toString("utf8"), nextOffset: offset + bytesRead,
+        complete: offset + bytesRead >= (await stream.stat()).size };
+    } finally { await stream.close(); }
+  }
+
+  async watchReceipts(scope: WorkspaceScope, submitted: (job: Job) => void) {
+    const directory = join(scope.directory, "receipts");
+    if (this.inboxes.has(directory)) return;
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if (this.inboxes.has(directory)) return;
+    const processReceipt = async (name: string) => {
+      if (!/^[a-f0-9-]{36}\.json$/i.test(name)) return;
+      const path = join(directory, name);
+      try {
+        const job = await this.submit(scope, name.slice(0, -5), receiptSchema.parse(JSON.parse(await readFile(path, "utf8"))));
+        await unlink(path);
+        submitted(job);
+      } catch (error) {
+        if (!isMissing(error)) console.error("workflow-desk: external receipt left for review", name, error);
+      }
+    };
+    const watcher = watch(directory, (_event, name) => { if (name) void processReceipt(name); });
+    watcher.on("error", (error) => {
+      this.inboxes.delete(directory);
+      watcher.close();
+      console.error("workflow-desk: receipt inbox could not be watched", error);
+    });
+    this.inboxes.set(directory, watcher);
+    await Promise.all((await readdir(directory)).map(processReceipt));
+  }
+
+  async stop() {
+    for (const watcher of this.inboxes.values()) watcher.close();
+    this.inboxes.clear();
+    for (const process of this.processes.values()) process.stop("canceled");
+    await Promise.all([...this.processes.values()].map(({ done }) => done));
+  }
+}

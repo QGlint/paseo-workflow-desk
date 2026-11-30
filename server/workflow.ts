@@ -1,0 +1,475 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import type { PaseoApi } from "@getpaseo/client";
+import { z } from "zod";
+import {
+  nodeIdentity, nodeMetadataKey, runSchema, templateSchema,
+  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode,
+} from "../shared/contracts.ts";
+import type { Jobs } from "./jobs.ts";
+import { evidencePath, freeze } from "./context.ts";
+import { executionGraph, feedbackFor, flowLines, isAgent, nodePrompt, orderGraph, takesEdge, validateGraph, validateRunnableGraph } from "./graph.ts";
+import { documentPath, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
+
+const verdict = z.object({ verdict: z.enum(["pass", "fail"]), summary: z.string().min(1), evidence: z.array(z.string().min(1).max(512)).max(32).default([]) });
+const outputSchema = {
+  type: "object",
+  properties: { verdict: { type: "string", enum: ["pass", "fail"] }, summary: { type: "string" }, evidence: { type: "array", items: { type: "string" } } },
+  required: ["verdict", "summary", "evidence"],
+  additionalProperties: false,
+};
+const waitingStatuses = new Set(["dispatching", "running"]);
+const terminalStatuses = new Set(["passed", "failed", "skipped", "canceled"]);
+
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 4000);
+}
+
+function resultOf(output: string) {
+  const body = output.trim().replace(/^(?:---\s*)+/, "")
+    .replace(/^```(?:json)?\s*\n/i, "").replace(/\n\s*```$/, "");
+  try {
+    const value = verdict.safeParse(JSON.parse(body));
+    return value.success ? value.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isCodex(provider: string): boolean {
+  return provider === "codex" || provider.startsWith("codex/");
+}
+
+export class Workflows {
+  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly ownedRuns = new Set<string>();
+  private stopping = false;
+
+  private readonly jobs: Jobs;
+  private readonly changed: (id: string) => void;
+
+  constructor(jobs: Jobs, changed: (id: string) => void) {
+    this.jobs = jobs;
+    this.changed = changed;
+  }
+
+  stop(): void {
+    this.stopping = true;
+  }
+
+  private async serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(key);
+    const next = (previous ?? Promise.resolve()).catch(() => {}).then(action);
+    this.queues.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (this.queues.get(key) === next) this.queues.delete(key);
+    }
+  }
+
+  listTemplates(scope: WorkspaceScope) {
+    return listDocuments(join(scope.directory, "templates"), templateSchema);
+  }
+
+  listRuns(scope: WorkspaceScope) {
+    return listDocuments(join(scope.directory, "runs"), runSchema);
+  }
+
+  async writeTemplate(scope: WorkspaceScope, graph: Graph, id?: string, revision?: number) {
+    validateGraph(graph);
+    const templateId = id ?? randomUUID();
+    const path = documentPath(scope, "templates", templateId);
+    return this.serialize(path, async () => {
+      const current = await readDocument(path, templateSchema);
+      if (id && (!current || revision !== current.revision)) throw new Error("模板已被修改。请重新打开模板后再保存。");
+      const updated = { id: templateId, revision: (current?.revision ?? 0) + 1, graph };
+      await saveDocument(path, updated);
+      this.changed(scope.id);
+      return updated;
+    });
+  }
+
+  getRun(scope: WorkspaceScope, id: string) {
+    return readDocument(documentPath(scope, "runs", id), runSchema);
+  }
+
+  private async putRun(scope: WorkspaceScope, run: Run) {
+    run.updatedAt = new Date().toISOString();
+    await saveDocument(documentPath(scope, "runs", run.id), run);
+    this.changed(scope.id);
+  }
+
+  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string }, settings: ExecutionSettings) {
+    const key = documentPath(scope, "runs", options.runId);
+    const run = await this.serialize(key, async () => {
+      const existing = await this.getRun(scope, options.runId);
+      if (existing) {
+        if (existing.parentId !== options.parentId || existing.template.id !== options.templateId
+          || existing.template.revision !== options.revision) throw new Error("运行请求 ID 已绑定到另一份请求。");
+        return existing;
+      }
+      const template = await readDocument(documentPath(scope, "templates", options.templateId), templateSchema);
+      if (!template || template.revision !== options.revision) throw new Error("模板版本已变化，请重新选择模板。");
+      validateRunnableGraph(template.graph);
+      const commandProfiles = Object.fromEntries(template.graph.nodes.flatMap((node) => {
+        if (node.kind !== "command") return [];
+        const name = node.data.command!;
+        const profile = Object.hasOwn(settings.commands, name) && settings.commands[name];
+        if (!profile || (node.data.args?.length && !profile.allowNodeArgs)) {
+          throw new Error(`命令配置 ${name} 未授权该节点的执行参数。`);
+        }
+        return [[name, profile]];
+      }));
+      const context = await freeze(scope.cwd, template.graph);
+      const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
+      if (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider)) {
+        throw new Error("请选择当前工作区的 Codex 父 Agent。");
+      }
+      const provider = agent.provider.includes("/") ? agent.provider : agent.model ? `${agent.provider}/${agent.model}` : null;
+      if (!provider) throw new Error("父 Agent 尚无已知模型。请先在原生会话中选定模型。");
+      const timestamp = new Date().toISOString();
+      const newRun: Run = {
+        id: options.runId, parentId: agent.id, provider, modeId: agent.currentModeId ?? undefined,
+        thinkingOptionId: agent.thinkingOptionId ?? undefined, template, status: "running", createdAt: timestamp, updatedAt: timestamp,
+        context, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
+        nodes: executionGraph(template.graph).nodes.map((node) => ({ id: node.id, status: "pending", attempts: [], evidence: [] })),
+      };
+      await this.putRun(scope, newRun);
+      this.ownedRuns.add(key);
+      return newRun;
+    });
+    if (this.ownedRuns.has(key)) this.queuePump(scope, paseo, run.id);
+    return run;
+  }
+
+  async control(scope: WorkspaceScope, paseo: PaseoApi, id: string,
+    action: "pause" | "resume" | "retry" | "cancel" | "approve" | "reject", nodeId?: string) {
+    await this.recover(scope, paseo, id);
+    const run = await this.serialize(documentPath(scope, "runs", id), async () => {
+      const current = await this.getRun(scope, id);
+      if (!current) throw new Error("当前工作区没有该运行。");
+      if (["historical", "completed", "canceled"].includes(current.status)) throw new Error("该运行已结算。");
+      const node = current.nodes.find((candidate) => candidate.id === nodeId);
+      if (action === "pause" && current.status === "running") current.status = "paused";
+      if (action === "resume" && current.status === "paused") current.status = "running";
+      if (action === "approve" || action === "reject") {
+        if (node?.status !== "approval") throw new Error("该节点未等待人工决定。");
+        node.status = action === "approve" ? "passed" : "failed";
+        node.output = action === "approve" ? "人工批准" : "人工拒绝";
+      }
+      if (action === "retry") {
+        if (!node || !["review", "failed"].includes(node.status)) throw new Error("请选择失败或待核对节点。");
+        if (current.status !== "review") throw new Error("只有待核对运行可以从指定节点重试。");
+        const previous = node.attempts.at(-1);
+        if (previous?.agentId) {
+          const agent = (await paseo.agents.ref(previous.agentId).refresh())?.agent;
+          if (agent?.status === "running" || agent?.status === "initializing") throw new Error("上一轮 Agent 仍在运行。");
+        }
+        if (previous?.jobId) {
+          const job = await this.jobs.get(scope, previous.jobId);
+          if (job && (["starting", "running", "waiting"].includes(job.status) || (job.pid && !job.finishedAt))) {
+            throw new Error("请先确认上一轮作业已退出。");
+          }
+        }
+        this.reset(node);
+        current.status = "running";
+      }
+      if (action === "cancel") {
+        current.status = "canceling";
+        for (const state of current.nodes) {
+          if (["pending", "approval"].includes(state.status)) state.status = "canceled";
+        }
+      }
+      await this.putRun(scope, current);
+      return current;
+    });
+    this.queuePump(scope, paseo, id);
+    return run;
+  }
+
+  async recover(scope: WorkspaceScope, paseo: PaseoApi, id: string) {
+    const key = documentPath(scope, "runs", id);
+    if (this.ownedRuns.has(key)) return;
+    await this.serialize(key, async () => {
+      if (this.ownedRuns.has(key)) return;
+      const run = await this.getRun(scope, id);
+      if (!run || !["running", "paused", "review", "canceling"].includes(run.status)) return;
+      for (const [nodeId, status] of Object.entries(run.notifications)) {
+        if (status === "sending") run.notifications[nodeId] = "review";
+      }
+      for (const node of run.nodes.filter((candidate) => waitingStatuses.has(candidate.status))) {
+        const attempt = node.attempts.at(-1);
+        if (attempt?.jobId) await this.jobs.recover(scope, attempt.jobId);
+        else if (!attempt?.result && attempt?.agentId) {
+          const agent = (await paseo.agents.ref(attempt.agentId).refresh())?.agent;
+          if (agent?.workspaceId === scope.id && (agent.status === "running" || agent.status === "initializing")) continue;
+          if (attempt.turnId) {
+            const output = await this.readTurn(paseo, attempt.agentId, attempt.turnId);
+            if (resultOf(output)) {
+              attempt.result = { outcome: "completed", output };
+              continue;
+            }
+          }
+          node.status = "review";
+          node.issue = "上次派发缺少可核实的轮次结果。";
+          if (run.status !== "canceling") run.status = "review";
+        }
+      }
+      this.ownedRuns.add(key);
+      await this.putRun(scope, run);
+    });
+    if (this.ownedRuns.has(key)) this.queuePump(scope, paseo, id);
+  }
+
+  private async readTurn(paseo: PaseoApi, agentId: string, turnId: string) {
+    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 4, wholeTurns: true });
+    return page.entries.flatMap(({ turnId: id, item }) =>
+      id === turnId && item.type === "assistant_message" ? [item.text] : []).at(-1) ?? "";
+  }
+
+  async resolveAttempt(scope: WorkspaceScope, input: { id: string; workspaceId: string | null; provider: string; metadata: Readonly<Record<string, unknown>> }) {
+    if (input.workspaceId !== scope.id) return null;
+    const identity = nodeIdentity.safeParse(input.metadata[nodeMetadataKey]);
+    if (!identity.success || identity.data.workspaceId !== scope.id) return null;
+    const run = await this.getRun(scope, identity.data.runId);
+    const state = run?.nodes.find((node) => node.id === identity.data.nodeId);
+    const attempt = state?.attempts.at(-1);
+    const node = run?.template.graph.nodes.find((value) => value.id === identity.data.nodeId);
+    if (!run || !state || !attempt || !node || !waitingStatuses.has(state.status)
+      || attempt.number !== identity.data.attempt || attempt.agentId !== input.id) return null;
+    return { run, state, attempt, node };
+  }
+
+  async turnStarted(scope: WorkspaceScope, identity: NodeIdentity, agentId: string, turnId: string | null) {
+    await this.updateAttempt(scope, identity, agentId, (node) => {
+      const attempt = node.attempts.at(-1)!;
+      if (attempt.turnId && attempt.turnId !== turnId) return false;
+      attempt.turnId = turnId ?? attempt.turnId;
+      node.status = "running";
+      return true;
+    });
+  }
+
+  async turnEnded(scope: WorkspaceScope, paseo: PaseoApi, identity: NodeIdentity, agentId: string, turnId: string | null,
+    outcome: "completed" | "failed" | "canceled", detail = "") {
+    let output = detail;
+    if (turnId && outcome === "completed") {
+      try {
+        output = await this.readTurn(paseo, agentId, turnId);
+      } catch (error) {
+        console.error("eda-workflow: could not read the completed turn", error);
+      }
+    }
+    const updated = await this.updateAttempt(scope, identity, agentId, (node) => {
+      const attempt = node.attempts.at(-1)!;
+      if (attempt.result || (attempt.turnId && attempt.turnId !== turnId)) return false;
+      attempt.turnId = turnId ?? attempt.turnId;
+      attempt.result = { outcome, output: output.slice(0, 40_000) };
+      return true;
+    });
+    if (updated) this.queuePump(scope, paseo, identity.runId);
+  }
+
+  private async updateAttempt(scope: WorkspaceScope, identity: NodeIdentity, agentId: string, update: (node: RunNode) => boolean) {
+    const key = documentPath(scope, "runs", identity.runId);
+    return this.serialize(key, async () => {
+      const run = await this.getRun(scope, identity.runId);
+      const node = run?.nodes.find((candidate) => candidate.id === identity.nodeId);
+      const attempt = node?.attempts.at(-1);
+      if (!run || !node || attempt?.agentId !== agentId || attempt.number !== identity.attempt
+        || !waitingStatuses.has(node.status) || !update(node)) return false;
+      await this.putRun(scope, run);
+      return true;
+    });
+  }
+
+  queuePump(scope: WorkspaceScope, paseo: PaseoApi, id: string) {
+    if (this.stopping) return;
+    const key = documentPath(scope, "runs", id);
+    void this.serialize(key, async () => {
+      if (this.stopping) return;
+      const run = await this.getRun(scope, id);
+      if (run) await this.pump(scope, paseo, run);
+    }).catch((error) => console.error("eda-workflow: scheduler failed", error));
+  }
+
+
+  private reset(node: RunNode) {
+    node.status = "pending";
+    node.evidence = [];
+    delete node.output;
+    delete node.issue;
+  }
+
+  private async settle(scope: WorkspaceScope, state: RunNode) {
+    const attempt = state.attempts.at(-1);
+    if (!attempt) return;
+    if (attempt.jobId) {
+      const job = await this.jobs.get(scope, attempt.jobId);
+      if (job && ["running", "starting", "waiting"].includes(job.status)) return;
+      state.status = job?.status === "completed" ? "passed" : job?.status === "canceled" ? "canceled"
+        : job?.status === "review" || !job ? "review" : "failed";
+      state.output = job?.receipt?.summary;
+      state.issue = state.status === "review" ? (job?.receipt?.summary ?? "原作业进程或收据待核对。") : undefined;
+      state.evidence = job?.receipt ? [...new Set([...job.receipt.evidence, ...(job.receipt.firstFailure ? [job.receipt.firstFailure] : [])])] : [];
+      return;
+    }
+    if (!attempt.result) return;
+    const result = resultOf(attempt.result.output);
+    state.output = result?.summary ?? attempt.result.output;
+    state.status = attempt.result.outcome === "canceled" ? "canceled" : attempt.result.outcome !== "completed" ? "failed"
+      : result?.verdict === "pass" ? "passed" : result ? "failed" : "review";
+    if (result) {
+      try {
+        state.evidence = await Promise.all(result.evidence.map((path) => evidencePath(scope.cwd, path)));
+      } catch (error) {
+        state.status = "review";
+        state.issue = errorMessage(error);
+      }
+    }
+    if (state.status === "review" && !state.issue) state.issue = "Agent 没有返回可验证的结论。";
+  }
+
+  private async notifyGate(scope: WorkspaceScope, paseo: PaseoApi, run: Run, state: RunNode, sources: RunNode[]) {
+    if (run.notifications[state.id]) return;
+    run.notifications[state.id] = "sending";
+    const summary = {
+      runId: run.id, nodeId: state.id, context: run.context, verdict: state.status,
+      members: sources.map((source) => ({ id: source.id, status: source.status, summary: source.output, evidence: source.evidence })),
+    };
+    const report = documentPath(scope, "summaries", run.id);
+    const existing = await readDocument(report, z.record(z.string(), z.unknown())) ?? {};
+    await saveDocument(report, { ...existing, [state.id]: summary });
+    await this.putRun(scope, run);
+    const passed = sources.filter((source) => source.status === "passed").length;
+    try {
+      await paseo.agents.ref(run.parentId).send(
+        `模板 ${run.template.id}@${run.template.revision}\n流程 ${run.id} / ${state.id} ${state.status} pass=${passed} fail=${sources.length - passed}\n${report}`,
+        { messageId: `workflow-desk:${run.id}:${state.id}`, sourceAgentId: run.parentId, activeTurnBehavior: "queue" },
+      );
+      run.notifications[state.id] = "sent";
+    } catch (error) {
+      run.notifications[state.id] = "review";
+      console.error("workflow-desk: gate notification could not be confirmed", error);
+    }
+  }
+
+  private async dispatch(scope: WorkspaceScope, paseo: PaseoApi, run: Run, graph: Graph, node: GraphNode,
+    state: RunNode, states: Map<string, RunNode>) {
+    const agent = isAgent(node);
+    const attempt: Attempt = { number: state.attempts.length + 1, ...(agent ? { agentId: randomUUID() } : { jobId: randomUUID() }),
+      turnId: null, dispatchTime: new Date().toISOString() };
+    state.attempts.push(attempt);
+    state.status = "dispatching";
+    await this.putRun(scope, run);
+    try {
+      if (attempt.agentId) {
+        const context = run.context;
+        const handoff = context
+          ? `Frozen revision: ${context.revision ?? "none"}; input fingerprint: ${context.inputFingerprint}.`
+          : "";
+        const configured = node.data.provider ?? run.provider;
+        const provider = node.data.model ? `${configured.split("/")[0]}/${node.data.model}` : configured;
+        await paseo.workspaces.ref(scope.id).agents.create({
+          idempotencyKey: `${run.id}/${node.id}/${attempt.number}`,
+          agentId: attempt.agentId, parent: run.parentId, background: false,
+          config: { provider, modeId: isCodex(provider) ? run.modeId : undefined,
+            thinkingOptionId: node.data.thinkingOptionId ?? (provider === run.provider ? run.thinkingOptionId : undefined) },
+          title: `${graph.name} · ${node.data.label}`.slice(0, 160),
+          prompt: nodePrompt(graph, node, states, handoff),
+          outputSchema, labels: { "workflow-desk-run": run.id },
+          metadata: { [nodeMetadataKey]: { workspaceId: scope.id, runId: run.id, nodeId: node.id, attempt: attempt.number } },
+        });
+      } else {
+        await this.jobs.begin(scope, {
+          id: attempt.jobId!, runId: run.id, nodeId: node.id, attempt: attempt.number,
+          type: node.kind === "external" ? "external" : "command", tool: node.data.command ?? node.data.label,
+        }, node.kind === "external" ? null : { profile: run.commandProfiles[node.data.command!],
+          args: (node.data.args ?? []).filter(Boolean), evidence: (node.data.evidence ?? []).filter(Boolean), timeoutSeconds: node.data.timeoutSeconds },
+        () => this.queuePump(scope, paseo, run.id));
+      }
+      state.status = "running";
+    } catch (error) {
+      state.status = "review";
+      state.issue = `派发结果待核对：${errorMessage(error)}`;
+      run.status = "review";
+    }
+    await this.putRun(scope, run);
+  }
+
+  private async pump(scope: WorkspaceScope, paseo: PaseoApi, run: Run) {
+    if (!["running", "paused", "review", "canceling"].includes(run.status)) return;
+    const graph = executionGraph(run.template.graph);
+    const edges = flowLines(graph);
+    const states = new Map(run.nodes.map((node) => [node.id, node]));
+    for (const active of run.nodes.filter((node) => waitingStatuses.has(node.status))) {
+      await this.settle(scope, active);
+      if (run.status === "canceling" && waitingStatuses.has(active.status)) {
+        const attempt = active.attempts.at(-1);
+        if (attempt?.jobId) {
+          const job = await this.jobs.get(scope, attempt.jobId);
+          if (job?.type === "command") await this.jobs.cancel(scope, job.id).catch((error) => { active.issue = errorMessage(error); });
+          await this.settle(scope, active);
+        } else if (attempt?.agentId) {
+          const handle = paseo.agents.ref(attempt.agentId);
+          try {
+            await handle.archive();
+            const stopped = await handle.waitForFinish(2500);
+            if (stopped.status === "idle" || stopped.status === "error") active.status = "canceled";
+            else active.issue = "等待 Agent 确认停止。";
+          } catch {
+            active.issue = "Agent 退出结果待核对。";
+          }
+        }
+      }
+    }
+    if (run.status === "canceling") {
+      if (!run.nodes.some((node) => waitingStatuses.has(node.status) || node.status === "review")) run.status = "canceled";
+      await this.putRun(scope, run);
+      return;
+    }
+    if (run.nodes.some((node) => node.status === "review")) run.status = "review";
+    if (this.stopping || run.status !== "running") {
+      await this.putRun(scope, run);
+      return;
+    }
+    for (const state of run.nodes.filter((node) => node.status === "failed")) {
+      const feedback = feedbackFor(graph, state.id);
+      if (feedback && states.get(feedback.root.id)!.attempts.length <= (feedback.root.data.retryLimit ?? 0)) {
+        for (const id of feedback.ids) this.reset(states.get(id)!);
+      }
+    }
+    let slots = run.parallelism - run.nodes.filter((node) => waitingStatuses.has(node.status)).length;
+    for (const node of orderGraph(graph)) {
+      const state = states.get(node.id)!;
+      if (state.status !== "pending") continue;
+      const incoming = edges.filter((edge) => edge.target === node.id);
+      const sources = incoming.map((edge) => states.get(edge.source)!);
+      if (sources.some((source) => !terminalStatuses.has(source.status))) continue;
+      const eligible = incoming.filter((edge, index) => takesEdge(edge, sources[index]));
+      if (node.kind === "join" && sources.some((source) => source.status !== "skipped")) {
+        state.status = eligible.length === incoming.length ? "passed" : "failed";
+        state.output = `${eligible.length}/${incoming.length} 个必需节点通过`;
+        state.evidence = [...new Set(sources.flatMap((source) => source.evidence))];
+        if (node.data.notify) await this.notifyGate(scope, paseo, run, state, sources);
+      } else if (incoming.length && !eligible.length) state.status = "skipped";
+      else if (node.kind === "approval" || node.kind === "pause") state.status = "approval";
+      else if (!["command", "external"].includes(node.kind) && !isAgent(node)) state.status = "passed";
+      else if (slots > 0) {
+        await this.dispatch(scope, paseo, run, graph, node, state, states);
+        slots--;
+        if (run.status !== "running") break;
+      }
+    }
+    if (run.status === "running" && run.nodes.every((node) => terminalStatuses.has(node.status))) {
+      const failed = run.nodes.some((state) => state.status === "failed" && !edges.some((edge) =>
+        edge.source === state.id && (edge.condition?.type === "fail" || graph.nodes.find((node) => node.id === edge.target)?.kind === "join")
+        && ["passed", "failed"].includes(states.get(edge.target)!.status)));
+      const reachedEnd = graph.nodes.some((node) => node.kind === "end" && states.get(node.id)?.status === "passed");
+      run.status = reachedEnd && !failed ? "completed" : "failed";
+      this.ownedRuns.delete(documentPath(scope, "runs", run.id));
+    }
+    await this.putRun(scope, run);
+  }
+}
