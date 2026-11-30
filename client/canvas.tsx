@@ -2,8 +2,8 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { normalizeLegacyNodes } from "../shared/legacy-nodes.js";
 import { useMemo, useRef, useState } from "react";
 import { PanResponder, Pressable, ScrollView, View } from "react-native";
-import { graphSchema, type Graph, type GraphLine, type GraphNode } from "../shared/contracts.ts";
-import { Action, Box, errorText, Field, Label, newId, Row } from "./ui.tsx";
+import { graphSchema, type Graph, type GraphLine, type GraphNode, type RunNode } from "../shared/contracts.ts";
+import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
 
 const CARD_WIDTH = 154;
 const CARD_HEIGHT = 70;
@@ -35,6 +35,25 @@ function makeLine(source: string, target: string, route: Routing): GraphLine {
   };
 }
 
+export function starterGraph(): Graph {
+  const start = makeNode("start", { x: 0, y: 0 });
+  const inspect = makeNode("agent", { x: 184, y: 0 });
+  inspect.data = {
+    label: "检查工作区",
+    content: "Inspect the workspace without modifying files. If there is a README, read its introduction and cite its workspace-relative path as evidence. Otherwise, describe the visible project files and leave evidence empty. Report a one-sentence verified result.",
+  };
+  const approval = makeNode("approval", { x: 368, y: 0 });
+  const end = makeNode("end", { x: 368, y: 112 });
+  return {
+    id: newId(), name: "示例 · 工作区检查", mode: "mode1", nodes: [start, inspect, approval, end],
+    lines: [
+      makeLine(start.id, inspect.id, "always"),
+      makeLine(inspect.id, approval.id, "pass"),
+      makeLine(approval.id, end.id, "pass"),
+    ],
+  };
+}
+
 export function parseGraph(input: string): Graph {
   const value = JSON.parse(input);
   const record = value?.graph ?? value?.template?.graph ?? value?.template ?? value;
@@ -48,46 +67,51 @@ export function parseGraph(input: string): Graph {
   });
 }
 
-function NodeCard({ theme, node, point, zoom, selected, onSelect, onMove }: {
+function NodeCard({ theme, node, point, zoom, selected, status, onSelect, onMove }: {
   theme: PluginSurfaceProps["theme"]; node: GraphNode; point: Point; zoom: number; selected: boolean;
-  onSelect(): void; onMove(point: Point): void;
+  status?: RunNode["status"]; onSelect(): void; onMove?: (point: Point) => void;
 }) {
   const [delta, setDelta] = useState({ x: 0, y: 0 });
   const callbacks = useRef({ onSelect, onMove, point, zoom });
   callbacks.current = { onSelect, onMove, point, zoom };
   const pan = useMemo(() => PanResponder.create({
-    onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 5,
+    onMoveShouldSetPanResponder: (_, gesture) => Boolean(callbacks.current.onMove)
+      && Math.abs(gesture.dx) + Math.abs(gesture.dy) > 5,
     onPanResponderGrant: () => callbacks.current.onSelect(),
     onPanResponderMove: (_, gesture) => setDelta({ x: gesture.dx, y: gesture.dy }),
     onPanResponderRelease: (_, gesture) => {
       const { point, zoom, onMove } = callbacks.current;
-      onMove({ x: Math.round(point.x + gesture.dx / zoom), y: Math.round(point.y + gesture.dy / zoom) });
+      onMove?.({ x: Math.round(point.x + gesture.dx / zoom), y: Math.round(point.y + gesture.dy / zoom) });
       setDelta({ x: 0, y: 0 });
     },
     onPanResponderTerminate: () => setDelta({ x: 0, y: 0 }),
   }), []);
+  const statusColor = status === "passed" ? theme.colors.statusSuccess : status === "failed" ? theme.colors.statusDanger
+    : status === "approval" || status === "review" ? theme.colors.statusWarning : undefined;
   return (
     <View
       {...pan.panHandlers}
       style={{
         position: "absolute", left: point.x * zoom + delta.x, top: point.y * zoom + delta.y,
         width: CARD_WIDTH * zoom, height: CARD_HEIGHT * zoom, borderRadius: 7,
-        borderWidth: selected ? 2 : 1, borderColor: selected ? theme.colors.accent : theme.colors.border,
+        borderWidth: selected ? 2 : 1, borderColor: selected ? theme.colors.accent : statusColor ?? theme.colors.border,
         backgroundColor: theme.colors.surface1, zIndex: selected ? 2 : 1,
       }}
     >
-      <Pressable accessibilityRole="button" accessibilityLabel={node.data.label} onPress={onSelect}
+      <Pressable accessibilityRole="button" accessibilityLabel={status ? `${node.data.label} · ${statusText[status]}` : node.data.label} onPress={onSelect}
         style={{ flex: 1, padding: 8, justifyContent: "center", overflow: "hidden" }}>
-        {(kinds[node.kind] ?? node.kind) !== node.data.label &&
-          <Label theme={theme} muted>{kinds[node.kind] ?? node.kind}</Label>}
+        {status
+          ? <Label theme={theme} muted>{statusText[status]}</Label>
+          : (kinds[node.kind] ?? node.kind) !== node.data.label && <Label theme={theme} muted>{kinds[node.kind] ?? node.kind}</Label>}
         <Label theme={theme} strong>{node.data.label}</Label>
       </Pressable>
     </View>
   );
 }
 
-function GraphCanvas({ theme, graph, selected, select, move }: {
-  theme: PluginSurfaceProps["theme"]; graph: Graph; selected: string | null; select(id: string): void; move(id: string, delta: Point): void;
+export function GraphCanvas({ theme, graph, selected, select, move, states }: {
+  theme: PluginSurfaceProps["theme"]; graph: Graph; selected: string | null; select(id: string): void;
+  move?: (id: string, point: Point) => void; states?: Map<string, RunNode["status"]>;
 }) {
   const [zoom, setZoom] = useState(1);
   const positions = graph.nodes.map(nodePosition);
@@ -113,12 +137,14 @@ function GraphCanvas({ theme, graph, selected, select, move }: {
             {graph.lines.map((edge) => {
               const from = plotted.get(edge.source), to = plotted.get(edge.target);
               if (!from || !to) return null;
-              const forward = to.x >= from.x;
-              const x = (from.x + (forward ? CARD_WIDTH : 0)) * zoom;
-              const y = (from.y + CARD_HEIGHT / 2) * zoom;
-              const targetX = (to.x + (forward ? 0 : CARD_WIDTH)) * zoom;
+              const vertical = Math.abs(to.y - from.y) > Math.abs(to.x - from.x);
+              const forward = vertical ? to.y >= from.y : to.x >= from.x;
+              const x = (from.x + (vertical ? CARD_WIDTH / 2 : forward ? CARD_WIDTH : 0)) * zoom;
+              const y = (from.y + (vertical ? forward ? CARD_HEIGHT : 0 : CARD_HEIGHT / 2)) * zoom;
+              const targetX = (to.x + (vertical ? CARD_WIDTH / 2 : forward ? 0 : CARD_WIDTH)) * zoom;
+              const targetY = (to.y + (vertical ? forward ? 0 : CARD_HEIGHT : CARD_HEIGHT / 2)) * zoom;
               const dx = targetX - x;
-              const dy = (to.y + CARD_HEIGHT / 2) * zoom - y;
+              const dy = targetY - y;
               const length = Math.hypot(dx, dy);
               const angle = Math.atan2(dy, dx);
               const color = edge.condition?.type === "fail" ? theme.colors.statusDanger :
@@ -129,9 +155,13 @@ function GraphCanvas({ theme, graph, selected, select, move }: {
               }}><View style={{ position: "absolute", right: 0, top: -3, width: 7, height: 7,
                 borderTopWidth: 2, borderRightWidth: 2, borderColor: color, transform: [{ rotate: "45deg" }] }} /></View>;
             })}
-            {graph.nodes.map((node) => <NodeCard key={node.id} theme={theme} node={node} point={plotted.get(node.id)!}
-              zoom={zoom} selected={node.id === selected} onSelect={() => select(node.id)}
-              onMove={(point) => move(node.id, { x: point.x + origin.x, y: point.y + origin.y })} />)}
+            {graph.nodes.map((node) => {
+              const stateId = node.kind === "proxy" ? node.proxySourceId ?? node.id : node.id;
+              return <NodeCard key={node.id} theme={theme} node={node} point={plotted.get(node.id)!}
+                zoom={zoom} selected={stateId === selected} status={states?.get(stateId)}
+                onSelect={() => select(move ? node.id : stateId)}
+                onMove={move ? (point) => move(node.id, { x: point.x + origin.x, y: point.y + origin.y }) : undefined} />;
+            })}
           </View>
         </ScrollView>
       </ScrollView>
@@ -177,6 +207,8 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
 
   return (
     <View style={{ gap: 12 }}>
+      <GraphCanvas theme={theme} graph={graph} selected={selected} select={pick}
+        move={(id, position) => update(id, (value) => ({ ...value, position }))} />
       <Field theme={theme} label="模板名称" value={graph.name} onChangeText={(name) => change({ ...graph, name })} />
       <Field theme={theme} label="工作流指令（可选，注入节点 Agent）" multiline value={graph.instructions ?? ""}
         onChangeText={(value) => change({ ...graph, instructions: value || undefined })} />
@@ -201,8 +233,6 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
       </Box>}
       {showExport && <Field theme={theme} label="模板 JSON" multiline editable={false} value={JSON.stringify(graph, null, 2)} />}
       {error ? <Label theme={theme}>{error}</Label> : null}
-      <GraphCanvas theme={theme} graph={graph} selected={selected} select={pick}
-        move={(id, position) => update(id, (value) => ({ ...value, position }))} />
       {node && <Box theme={theme}>
         <Label theme={theme} strong>{node.data.label || node.id}</Label>
         {!["start", "end", "pause"].includes(node.kind) && <Field theme={theme} label="节点名称" value={node.data.label}

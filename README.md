@@ -10,7 +10,7 @@ Use Paseo 0.18.2 or 0.18.1 and a configured native Codex provider. On the target
 paseo plugin add git:QGlint/paseo-workflow-desk
 ```
 
-Open **打开工作流台** from the workspace Command Center. In **画布**, drag the nodes and connect them with flow, pass, failure, or context edges. Save a revision and choose an existing Codex agent in that workspace. Use **运行** to switch runs, inspect their agents and jobs, and approve or reject a gate.
+Open **打开工作流台** from the workspace Command Center. A workspace without saved templates opens a connected example on the canvas. Use **保存并运行** with an existing Codex agent in that workspace to try it. In **画布**, drag nodes and connect them with flow, pass, failure, or context edges. Use **运行** to switch runs, see status on the workflow graph, inspect agents and jobs, and approve or reject a gate.
 
 ## Run the example
 

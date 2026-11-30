@@ -3,7 +3,10 @@ import { Panel } from "./client/panel.tsx";
 import { Settings } from "./client/settings.tsx";
 
 export default function contribute(client: PluginClientContext) {
-  const panel = client.addWorkspacePanel({ id: "workbench", title: "工作流台", icon: "Workflow", Component: Panel });
+  const panel = client.addWorkspacePanel({
+    id: "workbench", title: "工作流台", icon: "Workflow", context: "workspace",
+    locations: ["workspace", "explorer"], Component: Panel,
+  });
   const command = client.addCommandCenterItem({
     id: "open-workbench",
     title: "打开工作流台",
