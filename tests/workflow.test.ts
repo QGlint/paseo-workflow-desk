@@ -404,3 +404,60 @@ test("joint callback waits for bundled work and counts a missing tool exit as re
   assert.equal(notifications.length, 1);
   assert.match(notifications[0], /review pass=1 fail=0 review=1/);
 });
+
+test("callback-only runs publish one terminal summary for the protected receiver", async (t) => {
+  const { scope, engine, notifications, paseo } = await setup(t);
+  paseo.agents.ref = () => ({
+    refresh: async () => ({ agent: { id: "parent", workspaceId: scope.id, provider: "codebuddy-code", model: "minimax-m2.7" } }),
+    send: async (message: string) => { notifications.push(message); },
+  }) as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  const template = await engine.writeTemplate(scope, graph([
+    node("start", "start"), node("first", "command", { command: "check" }), node("second", "command", { command: "check" }),
+    node("join", "join", { notify: true }), node("end", "end"),
+  ], [link("start", "first"), link("start", "second"), link("first", "join"), link("second", "join"), link("join", "end")]));
+  const options = { runId: randomUUID(), templateId: template.id, parentId: "parent", revision: 1, callbackOnly: "c".repeat(64) };
+  const settings = { maxConcurrent: 2, commands: {
+    check: { executable: process.execPath, args: ["-e", "setTimeout(()=>{},100)"], allowNodeArgs: false },
+  } };
+  await engine.start(scope, paseo, options, settings);
+  const summary = join(scope.cwd, ".paseo/callback-results", options.runId + ".json");
+  await assert.rejects(readFile(summary), /ENOENT/);
+  const ended = await check(() => engine.getRun(scope, options.runId), (value) => value?.notifications.round === "sent");
+  assert.equal(ended?.status, "completed");
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].split("\n").at(-1), summary);
+  const result = JSON.parse(await readFile(summary, "utf8"));
+  assert.equal(result.jobs.length, 2);
+  assert.equal(result.jobs[0].exitCode, 0);
+  assert.equal(result.jobs[0].directory, undefined);
+  await engine.start(scope, paseo, options, settings);
+  assert.equal(notifications.length, 1);
+  await assert.rejects(engine.start(scope, paseo, { ...options, callbackOnly: undefined }, settings), /绑定/);
+});
+
+test("callback-only profiles reject host MCP, unwrapped receivers, and unmanaged execution", async (t) => {
+  const { scope } = await setup(t);
+  const { CallbackGuard, validateCallbackTemplate } = await import("../server/callback-guard.ts");
+  await mkdir(join(scope.cwd, ".paseo"));
+  await writeFile(join(scope.cwd, ".paseo/workflow-desk.json"), JSON.stringify({
+    version: 1, name: "Callback test", callbackOnly: { protectedPaths: ["build"] },
+  }));
+  const profile = (await projectProfile(scope.cwd))!;
+  const guard = new CallbackGuard();
+  const available = (off: boolean) => ({ config: { get: async () => ({
+    config: { mcp: { injectIntoAgents: true }, providers: {
+      "callback-codex": { extends: "codex", paseoTools: { enabled: !off } },
+    } },
+  }) } }) as unknown as PaseoApi;
+  await assert.rejects(guard.providerAllowed(available(false), "callback-codex"), /关闭 Paseo MCP/);
+  assert.equal(await guard.providerAllowed(available(true), "callback-codex/gpt"), "codex");
+  await assert.rejects(guard.requireLive("parent", "callback-codex", profile.fingerprint), /受保护/);
+  const template = { id: randomUUID(), revision: 1,
+    graph: graph([node("open", "start"), node("work", "external"), node("finish", "end")],
+      [link("open", "work"), link("work", "finish")]) };
+  await assert.rejects(validateCallbackTemplate(scope, profile, template), /daemon 托管/);
+  template.graph.nodes[1] = node("work", "command", { command: "check", evidence: ["outputs.txt"] });
+  await assert.rejects(validateCallbackTemplate(scope, profile, template), /证据须写到受保护/);
+  template.graph.nodes[1] = node("work", "command", { command: "check", evidence: ["build/outputs.txt"] });
+  await validateCallbackTemplate(scope, profile, template);
+});

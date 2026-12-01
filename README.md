@@ -43,6 +43,26 @@ Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the projec
 - `AGENTS.md` is optional. A managed definition can explicitly pin an `agentsCommit` for traceability. The plugin always records the project policy fingerprint.
 - Callbacks continue while the panel is closed. After plugin or daemon restart, opening a project chat or panel reattaches the batch monitor. A dispatch in flight at restart is marked for review to avoid waking the chat twice.
 
+## Require callbacks for managed jobs
+
+Set `callbackOnly` in the project profile to opt in to Linux process and filesystem isolation. Declare the workspace-relative directories that will contain work in progress. List only the provider state directories it needs to write under the operator's home.
+
+```json
+{
+  "version": 1,
+  "name": "Example project",
+  "reports": "build/reports",
+  "callbackOnly": {
+    "protectedPaths": ["build"],
+    "writableState": [".codebuddy"]
+  }
+}
+```
+
+The daemon needs bubblewrap at `/usr/bin/bwrap`, Node.js at `/usr/bin/node`, and a password-protected TCP endpoint. On the exact provider profile used for the receiver, set `paseoTools.enabled: false` to close direct access to the daemon's host tools. Start a new receiver session after enabling the project profile. The guarded session has a private process view and temporary directory, and its view of the workspace is read-only with the declared live paths hidden. For Codex profiles the launch guard also turns off native shell tools. Keep separately configured provider tools and network services within the same trust boundary.
+
+Start the command-only workflow or the project's managed acceptance template from the workbench and select the protected receiver. The host checks its live isolation before starting. Active progress and approvals stay on the workbench. On completion the executor publishes a concise summary in `.paseo/callback-results/` and sends one callback to the receiver. Guarded jobs use daemon-owned execution. Generic manually started external nodes and model nodes require a separate unconstrained workflow.
+
 ## Migration and development
 
 Import a DSH or Workflow Desk template as JSON in the canvas. The importer preserves old roles and edges, maps old file nodes to task nodes, and keeps aliases attached to their original roles. Older Paseo EDA Workflow templates, history, and knowledge also have a workspace import action. A DSH template that depends on native Team, database, or a subgraph requires explicit migration before it can run. EDA applications can run through configured commands or external receipts.

@@ -232,7 +232,8 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const savedTemplates = snapshot.data?.templates ?? [];
   const projectTemplate = projectTemplates.some((record) => record.id === template?.id);
   const managed = Boolean(template && template.id === snapshot.data?.acceptanceTemplate);
-  const parents = (snapshot.data?.parents ?? []).filter(({ provider }) => managed || provider === "codex" || provider.startsWith("codex/"));
+  const callbackOnly = Boolean(snapshot.data?.callbackOnly);
+  const parents = (snapshot.data?.parents ?? []).filter(({ provider }) => managed || callbackOnly || provider === "codex" || provider.startsWith("codex/"));
   const parent = parents.find(({ id }) => id === parentId)
     ?? parents.find(({ id }) => id === observedAgent)
     ?? (managed ? undefined : parents[0]);
@@ -276,7 +277,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   }
 
   async function startDraft() {
-    if (!parent && !managed) return;
+    if (!parent && (!managed || callbackOnly)) return;
     const saved = template && !dirty ? template : await saveDraft();
     const inputs = extraInputs.split("\n").map((path) => path.trim()).filter(Boolean);
     const selection = JSON.stringify([saved.id, saved.revision, parent?.id, inputs, roundKey, artifactInput]);
@@ -300,7 +301,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
             <Text style={{ fontSize: 13, fontWeight: selected ? "600" : "400", color: selected ? theme.colors.foreground : theme.colors.foregroundMuted }}>{views[view]}</Text>
           </Pressable>;
         })}</Row>
-        <Label theme={theme} muted>{workspaceName ?? "当前工作区"}</Label>
+        <Label theme={theme} muted>{callbackOnly ? "强制回调 · " : ""}{workspaceName ?? "当前工作区"}</Label>
       </View>
       {snapshot.error && <Label theme={theme}>{errorText(snapshot.error)}</Label>}
       {error && <Label theme={theme}>{error}</Label>}
@@ -341,15 +342,15 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         <Row>
           <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 21, fontWeight: "700", flexGrow: 1 }}>{draft.name}</Text>
           <Action theme={theme} title={managed ? "登记并执行" : template && !dirty ? "运行流程" : "保存并运行"} selected
-            disabled={busy || (managed ? dirty || !roundKey.trim() || (snapshot.data?.requiresArtifact && !artifactInput.trim()) : !parent)} onPress={() => void perform(startDraft)} />
+            disabled={busy || (callbackOnly && !parent) || (managed ? dirty || !roundKey.trim() || (snapshot.data?.requiresArtifact && !artifactInput.trim()) : !parent)} onPress={() => void perform(startDraft)} />
           <Action theme={theme} title={projectTemplate ? "另存为工作区模板" : "保存模板"} disabled={busy}
             onPress={() => void perform(async () => { await saveDraft(); })} />
           {dirty && <Action theme={theme} title="放弃本次编辑" onPress={() => selectTemplate(template, () => draftStart.current)} />}
         </Row>
         {parent ? <Row>
-          <Label theme={theme} muted>{managed ? `回调至 ${parent.title}` : parent.title}</Label>
+          <Label theme={theme} muted>{managed || callbackOnly ? `回调至 ${parent.title}` : parent.title}</Label>
           {(managed || parents.length > 1) && <Action theme={theme} title="切换父 Agent" onPress={() => setShowParents(!showParents)} />}
-        </Row> : managed ? <Row>
+        </Row> : callbackOnly ? <Label theme={theme} muted>请先打开受保护的回调会话。</Label> : managed ? <Row>
           <Label theme={theme} muted>回调保存至轮次摘要</Label>
           {parents.length > 0 && <Action theme={theme} title="选择回调会话" onPress={() => setShowParents(!showParents)} />}
         </Row> : <Label theme={theme} muted>在当前工作区打开一个 Codex 会话，再运行流程。</Label>}

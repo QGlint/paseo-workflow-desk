@@ -16,6 +16,10 @@ const profileSchema = z.object({
   reports: relativePath.optional(),
   templates: z.array(templateSchema).max(24).default([]),
   acceptance: acceptanceDefinitionSchema.optional(),
+  callbackOnly: z.object({
+    protectedPaths: z.array(relativePath).min(1).max(32),
+    writableState: z.array(relativePath).max(12).default([]),
+  }).optional(),
 });
 
 export async function projectProfile(cwd: string) {

@@ -139,6 +139,7 @@ export const runSchema = z.object({
   parentId: id.nullable(),
   workspaceId: id.optional(),
   acceptance: acceptanceSchema.optional(),
+  callbackOnly: digest.optional(),
   provider: z.string(),
   modeId: z.string().optional(),
   thinkingOptionId: z.string().optional(),
@@ -173,7 +174,7 @@ export const workspaceState = defineRpc({
   name: "workspace.state", input: scope,
   output: z.object({
     templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(),
-    acceptanceTemplate: uuid.optional(), requiresArtifact: z.boolean().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
+    acceptanceTemplate: uuid.optional(), callbackOnly: z.boolean().optional(), requiresArtifact: z.boolean().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
     parents: z.array(z.object({ id, title: z.string(), provider: z.string() })),
   }),
 });

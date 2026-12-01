@@ -10,6 +10,7 @@ import {
 } from "./shared/contracts.ts";
 import { effectiveReceipt, projectJob } from "./shared/receipt-outcome.ts";
 import { listRounds, reserveRound } from "./server/acceptance.ts";
+import { CallbackGuard, requireCallbackHost, validateCallbackTemplate } from "./server/callback-guard.ts";
 import { evidencePath } from "./server/context.ts";
 import { Jobs } from "./server/jobs.ts";
 import { WorkspaceKnowledge } from "./server/knowledge.ts";
@@ -33,6 +34,7 @@ export default function contribute(server: PluginServerContext) {
   const jobs = new Jobs((scope) => notify(scope.id));
   const workflows = new Workflows(jobs, notify);
   const batches = new ProjectBatches();
+  const callbackGuard = new CallbackGuard();
 
   async function observe(scope: WorkspaceScope, paseo: PaseoApi) {
     await jobs.watchReceipts(scope, (job) => {
@@ -86,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   async function requireProject(agent: PluginHookAgent, paseo: PaseoApi) {
     const project = await projectForAgent(agent, paseo);
     if (!project) throw new Error("当前项目未启用 Workflow Desk 会话工具。");
+    if (project.profile.callbackOnly) throw new Error("此项目由执行器结算并回调，请从工作流台发起或审批。");
     batches.observe(project.scope, paseo);
     return project;
   }
@@ -104,8 +107,20 @@ export default function contribute(server: PluginServerContext) {
   async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string | null }) {
     const config = await settings.read();
     if (config.status !== "ready") throw new Error(config.error);
-    const { profile } = await readProject(scope.cwd);
+    const { profile, issue } = await readProject(scope.cwd);
+    if (issue) throw new Error(issue);
     const template = profile?.templates.find(({ id }) => id === options.templateId);
+    if (profile?.callbackOnly) {
+      await requireCallbackHost(scope);
+      const selected = template ?? (await workflows.listTemplates(scope)).find(({ id }) => id === options.templateId);
+      if (!selected || selected.revision !== options.revision) throw new Error("模板版本已经变化。");
+      if (!options.parentId) throw new Error("强制回调须选定接收会话。");
+      const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
+      if (!agent || agent.archivedAt || agent.workspaceId !== scope.id) throw new Error("请选择当前工作区的回调会话。");
+      await callbackGuard.providerAllowed(paseo, agent.provider);
+      await callbackGuard.requireLive(agent.id, agent.provider, profile.fingerprint);
+      await validateCallbackTemplate(scope, profile, selected);
+    }
     if (profile && template && profile.acceptance?.templateId === template.id) {
       if (options.revision !== template.revision) throw new Error("受管模板版本已经变化。");
       if (options.parentId) {
@@ -117,16 +132,19 @@ export default function contribute(server: PluginServerContext) {
       projectByWorkspace.set(target.id, profile.root);
       const existing = await workflows.getRun(target, round.id);
       if (existing) {
+        if (existing.callbackOnly !== (profile.callbackOnly ? profile.fingerprint : undefined)) {
+          throw new Error("原轮次按不同的回调策略登记。");
+        }
         await observe(target, paseo);
         return (await workflows.getRun(target, round.id)) ?? existing;
       }
       await observe(target, paseo);
       return workflows.start(target, paseo, { runId: round.id, templateId: round.template.id,
-        revision: round.template.revision, parentId: round.parentId, inputs: round.inputs }, config.values, round.template, round);
+        revision: round.template.revision, parentId: round.parentId, inputs: round.inputs, callbackOnly: profile.callbackOnly ? profile.fingerprint : undefined }, config.values, round.template, round);
     }
     if (options.roundKey || options.artifact) throw new Error("只有项目受管模板可以登记设计轮次和候选源包。");
     await observe(scope, paseo);
-    return workflows.start(scope, paseo, { ...options, runId: options.runId ?? randomUUID() }, config.values, template);
+    return workflows.start(scope, paseo, { ...options, runId: options.runId ?? randomUUID(), callbackOnly: profile?.callbackOnly ? profile.fingerprint : undefined }, config.values, template);
   }
 
   const projectTools = [
@@ -229,13 +247,42 @@ export default function contribute(server: PluginServerContext) {
   ];
 
   const hooks = [
+    server.addHook("agent.create.before", async ({ request }, { paseo }) => {
+      if (!request.workspaceId) return;
+      const scope = await workspaceScope(paseo, request.workspaceId);
+      const profile = await projectProfile(scope.cwd);
+      if (!profile?.callbackOnly) return;
+      await requireCallbackHost(scope);
+      await callbackGuard.providerAllowed(paseo, request.config.provider);
+      return { ...request, config: { ...request.config, mcpServers: {}, toolPolicy: undefined } };
+    }),
+    server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
+      if (request.source !== "agent") return;
+      const scope = await workspaceScope(paseo, request.workspaceId);
+      if ((await projectProfile(scope.cwd))?.callbackOnly) throw new Error("强制回调项目的 Agent 不可开启宿主终端。");
+    }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-      if (!request.workspaceId || request.purpose === "history") return;
+      if (!request.workspaceId) return;
+      const scope = await workspaceScope(paseo, request.workspaceId);
+      const profile = await projectProfile(scope.cwd);
+      const guarded = profile && { scope, profile };
+      const active = (await workflows.listRuns(scope)).find((run) => run.callbackOnly && !run.notifications.round
+        && ["running", "paused", "review", "canceling"].includes(run.status));
+      if (active && (!profile?.callbackOnly || profile.fingerprint !== active.callbackOnly)) {
+        throw new Error("运行中的强制回调流程仍持有原隔离策略。");
+      }
+      if (guarded?.profile.callbackOnly) {
+        await requireCallbackHost(scope);
+        const flavor = await callbackGuard.providerAllowed(paseo, request.provider);
+        const wrap = await callbackGuard.wrap(guarded.scope, guarded.profile, request.provider, request.agentId, request.cwd, flavor, request.purpose);
+        return { ...request, wrap, tools: [], mcpServers: {}, appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          "This session receives Workflow Desk callbacks. The executor owns the active job and the board shows progress. Use the delivered terminal summary.",
+        ] };
+      }
+      if (request.purpose === "history") return;
       if (!request.metadata[nodeMetadataKey]) {
-        const project = await projectForAgent(request, paseo).catch((error) => {
-          console.error("workflow-desk: invalid project profile", error);
-          return null;
-        });
+        const project = guarded;
         if (!project) return;
         batches.observe(project.scope, paseo);
         return { ...request, env: { ...request.env, WORKFLOW_DESK_PROJECT_ROOT: project.profile.root },
@@ -248,8 +295,8 @@ ${project.profile.instructions}`,
             : "Register long jobs together with wf_batch_create before launching them. Read the single completion summary once. Start the workflow only on user request.",
         ] };
       }
-      const scope = scopeForDirectory(request.workspaceId, await realpath(request.cwd));
-      const context = await workflows.resolveAttempt(scope, { ...request, id: request.agentId });
+      const nodeScope = scopeForDirectory(request.workspaceId, await realpath(request.cwd));
+      const context = await workflows.resolveAttempt(nodeScope, { ...request, id: request.agentId });
       if (!context) return;
       const role = context.node.data.systemPrompt?.trim();
       const instructions = context.run.template.graph.instructions?.trim();
@@ -262,6 +309,7 @@ ${project.profile.instructions}`,
       ],
         tools: [...request.tools, recallTool, captureTool] };
     }),
+    server.addHook("agent.archive.after", async ({ agent }) => { callbackGuard.forget(agent.id); }),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
       const identity = nodeIdentity.safeParse(agent.metadata[nodeMetadataKey]);
       if (!identity.success || identity.data.workspaceId !== agent.workspaceId) return;
@@ -301,6 +349,7 @@ ${project.profile.instructions}`,
       projectTemplates: profile?.templates ?? [],
       projectIssue: issue,
       acceptanceTemplate: profile?.acceptance?.templateId,
+      callbackOnly: Boolean(profile?.callbackOnly),
       requiresArtifact: profile?.acceptance?.requiresArtifact,
       templates: templates.sort((a, b) => a.graph.name.localeCompare(b.graph.name)),
       runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),

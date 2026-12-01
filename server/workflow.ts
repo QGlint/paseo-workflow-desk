@@ -8,6 +8,7 @@ import {
 } from "../shared/contracts.ts";
 import { authorize, verifyCandidate } from "./acceptance.ts";
 import { effectiveReceipt, projectJob } from "../shared/receipt-outcome.ts";
+import { publishCallbackSummary } from "./callback-guard.ts";
 import type { Jobs } from "./jobs.ts";
 import { evidencePath, freeze } from "./context.ts";
 import { executionGraph, feedbackFor, flowLines, isAgent, nodePrompt, orderGraph, takesEdge, validateGraph, validateRunnableGraph } from "./graph.ts";
@@ -102,14 +103,14 @@ export class Workflows {
     this.changed(scope.id);
   }
 
-  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string | null; inputs?: string[] }, settings: ExecutionSettings, projectTemplate?: Template,
+  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string | null; inputs?: string[]; callbackOnly?: Run["callbackOnly"] }, settings: ExecutionSettings, projectTemplate?: Template,
     frozen?: { context: NonNullable<Run["context"]>; acceptance: NonNullable<Run["acceptance"]> }) {
     const key = documentPath(scope, "runs", options.runId);
     const requestedInputs = [...new Set(options.inputs ?? [])];
     const run = await this.serialize(key, async () => {
       const existing = await this.getRun(scope, options.runId);
       if (existing) {
-        if (existing.parentId !== options.parentId || existing.template.id !== options.templateId
+        if (existing.parentId !== options.parentId || existing.template.id !== options.templateId || existing.callbackOnly !== options.callbackOnly
           || existing.template.revision !== options.revision || JSON.stringify(existing.requestedInputs) !== JSON.stringify(requestedInputs)) throw new Error("运行请求 ID 已绑定到另一份请求。");
         return existing;
       }
@@ -129,14 +130,17 @@ export class Workflows {
       if (inputs.length > 32) throw new Error("一轮最多可冻结 32 个输入文件。");
       const context = frozen?.context ?? await freeze(scope.cwd, { ...template.graph, inputs });
       const agent = options.parentId ? (await paseo.agents.ref(options.parentId).refresh())?.agent : null;
-      if (!frozen && (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider))) {
+      if (options.callbackOnly && (!agent || agent.workspaceId !== scope.id || agent.archivedAt)) {
+        throw new Error("强制回调需要当前工作区的受保护接收会话。");
+      }
+      if (!frozen && !options.callbackOnly && (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider))) {
         throw new Error("请选择当前工作区的 Codex 父 Agent。");
       }
       const provider = agent?.provider.includes("/") ? agent.provider : agent?.model ? `${agent.provider}/${agent.model}` : null;
-      if (!frozen && !provider) throw new Error("父 Agent 尚无已知模型。请先在原生会话中选定模型。");
+      if (!frozen && !options.callbackOnly && !provider) throw new Error("父 Agent 尚无已知模型。请先在原生会话中选定模型。");
       const timestamp = new Date().toISOString();
       const newRun: Run = {
-        id: options.runId, parentId: options.parentId, workspaceId: scope.id, acceptance: frozen?.acceptance,
+        id: options.runId, parentId: options.parentId, workspaceId: scope.id, acceptance: frozen?.acceptance, callbackOnly: options.callbackOnly,
         provider: provider ?? "", modeId: agent?.currentModeId ?? undefined,
         thinkingOptionId: agent?.thinkingOptionId ?? undefined, template, status: "running", createdAt: timestamp, updatedAt: timestamp,
         context, requestedInputs, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
@@ -277,10 +281,10 @@ export class Workflows {
       const run = await this.getRun(scope, id);
       if (!run) return;
       if (!["running", "paused", "review", "canceling"].includes(run.status)) {
-        if (run.acceptance && run.notifications.round === "sending") {
+        if ((run.acceptance || run.callbackOnly) && run.notifications.round === "sending") {
           run.notifications.round = "review";
           await this.putRun(scope, run);
-        } else if (run.acceptance && ["completed", "failed", "canceled"].includes(run.status)) {
+        } else if ((run.acceptance || run.callbackOnly) && ["completed", "failed", "canceled"].includes(run.status)) {
           await this.notifyRound(scope, paseo, run);
         }
         return;
@@ -452,21 +456,28 @@ export class Workflows {
   }
 
   private async notifyRound(scope: WorkspaceScope, paseo: PaseoApi, run: Run) {
-    if (!run.acceptance || run.notifications.round) return;
-    const work = (await this.jobs.list(scope)).filter((job) => job.runId === run.id && job.authorization?.roundId === run.id);
+    if ((!run.acceptance && !run.callbackOnly) || run.notifications.round) return;
+    const work = (await this.jobs.list(scope)).filter((job) => job.runId === run.id);
     const report = documentPath(scope, "summaries", run.id);
     const jobs = work.map(({ id, nodeId, status, receipt, directory }) => ({ id, nodeId, status, receipt, directory }));
-    await saveDocument(report, { roundId: run.id, roundKey: run.acceptance.key, context: run.context,
-      policy: run.acceptance.policy, configuration: run.acceptance.definition.configuration, status: run.status, nodes: run.nodes, jobs });
+    await saveDocument(report, { roundId: run.id, roundKey: run.acceptance?.key, context: run.context,
+      policy: run.acceptance?.policy, configuration: run.acceptance?.definition.configuration, status: run.status, nodes: run.nodes, jobs });
     run.notifications.round = "sending";
     await this.putRun(scope, run);
     try {
       if (run.parentId) {
         const passed = work.filter((job) => job.status === "completed").length;
         const failures = work.filter((job) => job.status === "failed" || job.status === "timed_out").length;
-        const policy = run.acceptance.policy.agentsCommit ? `AGENTS.md ${run.acceptance.policy.agentsCommit}` : `策略 ${run.acceptance.policy.fingerprint}`;
+        const policy = run.acceptance?.policy.agentsCommit ? `AGENTS.md ${run.acceptance.policy.agentsCommit}`
+          : run.acceptance ? `策略 ${run.acceptance.policy.fingerprint}` : "Workflow Desk";
+        const unknown = work.filter((job) => job.status === "review").length;
+        const published = run.callbackOnly ? await publishCallbackSummary(scope, run.id, {
+          runId: run.id, roundKey: run.acceptance?.key, policy: run.acceptance?.policy, revision: run.context?.revision, status: run.status,
+          nodes: run.nodes.map(({ id, status, issue, output }) => ({ id, status, issue, summary: output })),
+          jobs: work.map(({ nodeId, status, receipt }) => ({ nodeId, status, gate: receipt?.gate, exitCode: receipt?.exitCode, summary: receipt?.summary })),
+        }) : report;
         await paseo.agents.ref(run.parentId).send(
-          `${policy} · 候选 ${run.context?.revision}\n轮次 ${run.acceptance.key} ${run.id} ${run.status} pass=${passed} fail=${failures}\n${report}`,
+          `${policy} · 候选 ${run.context?.revision ?? "—"}\n轮次 ${run.acceptance?.key ?? run.template.graph.name} ${run.id} ${run.status} pass=${passed} fail=${failures}${unknown ? ` review=${unknown}` : ""}\n${published}`,
           { messageId: `workflow-desk:round:${run.id}`, sourceAgentId: run.parentId, activeTurnBehavior: "queue" });
       }
       run.notifications.round = "sent";
@@ -594,11 +605,14 @@ export class Workflows {
     if (run.status === "canceling") {
       if (!run.nodes.some((node) => waitingStatuses.has(node.status) || node.status === "review")) run.status = "canceled";
       await this.putRun(scope, run);
-      if (run.status === "canceled" && run.acceptance) await this.notifyRound(scope, paseo, run);
+      if (run.status === "canceled" && (run.acceptance || run.callbackOnly)) await this.notifyRound(scope, paseo, run);
       return;
     }
     if (run.nodes.some((node) => node.status === "review")) run.status = "review";
-    if (run.status === "review" && !run.acceptance && !this.stopping) await this.notifyReviewJoins(scope, paseo, run, graph, states);
+    if (run.status === "review" && !this.stopping) {
+      if (run.callbackOnly && !run.nodes.some((node) => waitingStatuses.has(node.status))) await this.notifyRound(scope, paseo, run);
+      else if (!run.acceptance && !run.callbackOnly) await this.notifyReviewJoins(scope, paseo, run, graph, states);
+    }
     if (this.stopping || run.status !== "running") {
       await this.putRun(scope, run);
       return;
@@ -619,7 +633,7 @@ export class Workflows {
       const eligible = incoming.filter((edge, index) => takesEdge(edge, sources[index]));
       if (node.kind === "join" && sources.some((source) => source.status !== "skipped")) {
         this.setJoin(state, sources, eligible.length, incoming.length);
-        if (node.data.notify && !run.acceptance) await this.notifyGate(scope, paseo, run, state, sources);
+        if (node.data.notify && !run.acceptance && !run.callbackOnly) await this.notifyGate(scope, paseo, run, state, sources);
       } else if (incoming.length && !eligible.length) state.status = "skipped";
       else if (node.kind === "approval" || node.kind === "pause") state.status = "approval";
       else if (!["command", "external"].includes(node.kind) && !isAgent(node)) state.status = "passed";
@@ -635,6 +649,6 @@ export class Workflows {
       this.ownedRuns.delete(documentPath(scope, "runs", run.id));
     }
     await this.putRun(scope, run);
-    if (run.acceptance && (run.status === "completed" || run.status === "failed")) await this.notifyRound(scope, paseo, run);
+    if ((run.acceptance || run.callbackOnly) && (run.status === "completed" || run.status === "failed")) await this.notifyRound(scope, paseo, run);
   }
 }
