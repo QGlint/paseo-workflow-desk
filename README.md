@@ -10,7 +10,7 @@ Use Paseo 0.18.2 or 0.18.1 and a configured native Codex provider. On the target
 paseo plugin add git:QGlint/paseo-workflow-desk
 ```
 
-Click **工作流台** in the workspace header to switch to the workflow tab. On compact layouts, find the same entry in the workspace's **···** menu. The **看板** tab groups runs by active, needs attention, and finished. Open a run card to inspect its nodes, agents, jobs, and approvals. Use **模板** to load the connected example, move nodes and edit edges on the canvas, and run it with a Codex chat from the same workspace. Workspace knowledge is available under **知识库**.
+Click **工作流台** in the workspace header or **画板** in the active chat's composer. The board opens on the same workspace. Its default view shows the primary chat and descendants as connected cards with live status, tool activity and brief results. Select a card to inspect it or open its native session. Same-host descendants in other workspaces remain visible under their parent. Use **启用流程控制** to choose and start a template. Managed runs use the same card canvas with their own dependency edges and node controls. Workspace knowledge is available under **知识库**.
 
 ## Run the example
 
@@ -25,7 +25,7 @@ Agent turns receive built-in instructions for verified results and evidence. Set
 
 ## Project tools in ordinary chats
 
-Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the project in. Its linked worktrees inherit the profile. Enable Paseo tool injection for Codex with `daemon.mcp.injectIntoAgents: true`. A profile is applied when a native Codex session opens, including sessions that have never opened the panel. Other projects use their existing session behavior. Keep the profile's instructions under project control.
+Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the project in. Its linked worktrees inherit the profile. Enable Paseo tool injection for Codex with `daemon.mcp.injectIntoAgents: true`. The profile is applied when a supported agent session opens, including sessions that have never opened the panel. Other projects use their existing session behavior. Keep the profile's instructions under project control.
 
 ```json
 {
@@ -39,6 +39,8 @@ Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the projec
 
 - Project templates use `{ "id": "<uuid>", "revision": 1, "graph": { … } }`. Bump the revision when you edit the graph. In the panel, project templates can be saved as workspace copies. In a chat, use `wf_project_templates` and `wf_start_template` to start a project template with the current chat as parent. Additional files in `inputs` are fingerprinted with the template inputs. Use `wf_run_status` for evidence and external job handoffs. `wf_run_approval` records the user's explicit decision.
 - To run a standalone batch in an ordinary chat, call `wf_batch_create` with a stable UUID, configuration, declared input paths, and all expected member names. Run each job under a supervisor in its returned directory. On actual exit publish a [standard receipt](examples/submit-receipt.mjs) atomically to the returned `receiptFile`. The receipt includes `exitCode`, `gate`, a short summary, and workspace evidence paths. The plugin writes a summary after all members settle and sends one compact message to the registering chat. `wf_batch_status` reports the summary path and dispatch status. A retry of the same registration reuses the original locations.
+- A project can opt its official template into managed acceptance with an `acceptance` definition. The backend assigns one candidate per project and design round key, checks the checkout and inputs, and launches each configured stage with a handoff bound to its job, mode, configuration, prerequisite receipts and approval. The host checks the required evidence and produces the authoritative receipt on process exit. The summary is sent once at round completion to the optional nominated chat. Managed acceptance can start from the panel with no chat or model. For chat use, `wf_start_template` and `wf_batch_create` share the same design round key. Human approvals are entered directly on the board.
+- `AGENTS.md` is optional. A managed definition can explicitly pin an `agentsCommit` for traceability. The plugin always records the project policy fingerprint.
 - Callbacks continue while the panel is closed. After plugin or daemon restart, opening a project chat or panel reattaches the batch monitor. A dispatch in flight at restart is marked for review to avoid waking the chat twice.
 
 ## Migration and development

@@ -1,11 +1,12 @@
-import { useAgent, useRpc, useSubscription, useTabState, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo, useRpc, useSubscription, useTabState, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
 import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
   type Graph, type Job, type Run, type Template } from "../shared/contracts.ts";
-import { RunBoard } from "./board.tsx";
+import { ActivityBoard } from "./activity.tsx";
+import { useWorkspaceAgentSelection } from "./selection.ts";
 import { CanvasEditor, GraphCanvas, initialGraph, starterGraph } from "./canvas.tsx";
 import { KnowledgePanel } from "./knowledge.tsx";
 import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
@@ -16,7 +17,7 @@ const tabSchema = z.object({
   templateId: z.string().nullable().default(null),
 });
 const defaultTab: z.infer<typeof tabSchema> = { section: "board", runId: null, templateId: null };
-const views = { board: "看板", canvas: "模板", knowledge: "知识库" } as const;
+const views = { board: "画板", canvas: "模板", knowledge: "知识库" } as const;
 
 function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelProps["theme"]; workspaceId: string; job: Job }) {
   const read = useRpc(readJob);
@@ -90,13 +91,13 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs }: Pick<PluginWor
   const [jobId, setJob] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [showGraph, setShowGraph] = useState(false);
+
   const activeNode = run.nodes.find((node) => node.id === nodeId)
     ?? run.nodes.find((node) => ["dispatching", "running", "review", "approval"].includes(node.status))
     ?? [...run.nodes].reverse().find((node) => node.attempts.length)
     ?? run.nodes[0];
   const attempt = activeNode?.attempts.find((value) => value.number === attemptId) ?? activeNode?.attempts.at(-1);
-  const attention = useAgent(attempt?.agentId ?? run.parentId, (agent) => agent.attentionReason);
+  const attention = useAgent(attempt?.agentId ?? run.parentId ?? "", (agent) => agent.attentionReason);
   const nodeJobs = attempt ? jobs.filter((job) => job.id === attempt.jobId) : [];
   const job = nodeJobs.find((record) => record.id === jobId) ?? nodeJobs[0];
 
@@ -122,24 +123,18 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs }: Pick<PluginWor
     <Box theme={theme}>
       <Label theme={theme} strong>{run.template.graph.name} · {statusText[run.status]}</Label>
       <Label theme={theme} muted>{`模板版本 ${run.template.revision} · ${run.createdAt}`}</Label>
+      {run.acceptance && <Label theme={theme} muted>{`设计轮次 ${run.acceptance.key}`}</Label>}
       {run.context?.revision && <Text selectable style={{ color: theme.colors.foreground }}>{run.context.revision}</Text>}
       <Row>
         {["running", "paused", "review"].includes(run.status) && <Action theme={theme} title="取消运行" danger disabled={busy} onPress={() => void act("cancel")} />}
         {run.status === "running" && <Action theme={theme} title="暂停派发" disabled={busy} onPress={() => void act("pause")} />}
         {run.status === "paused" && <Action theme={theme} title="继续派发" disabled={busy} onPress={() => void act("resume")} />}
-        {navigation && <Action theme={theme} title="打开父 Agent" onPress={() => navigation.openAgent({ agentId: run.parentId })} />}
+        {navigation && run.parentId && <Action theme={theme} title="打开主会话" onPress={() => navigation.openAgent({ agentId: run.parentId! })} />}
       </Row>
     </Box>
-    <Row>
-      <Action theme={theme} title="节点列表" selected={!showGraph} onPress={() => setShowGraph(false)} />
-      <Action theme={theme} title="流程图" selected={showGraph} onPress={() => setShowGraph(true)} />
-    </Row>
-    {showGraph ? <GraphCanvas theme={theme} graph={run.template.graph} selected={activeNode?.id ?? null} select={selectNode}
-      states={new Map(run.nodes.map((node) => [node.id, node.status]))} /> : <Row>{run.nodes.map((node) => {
-      const title = run.template.graph.nodes.find(({ id }) => id === node.id)?.data.label ?? node.id;
-      return <Action key={node.id} theme={theme} title={`${title} · ${statusText[node.status]}`}
-        selected={node.id === activeNode?.id} onPress={() => selectNode(node.id)} />;
-    })}</Row>}
+    <GraphCanvas theme={theme} graph={run.template.graph} selected={activeNode?.id ?? null} select={selectNode}
+      states={new Map(run.nodes.map((node) => [node.id, node.status]))}
+      cards={new Map(run.nodes.map((node) => [node.id, { summary: node.issue ?? node.output }]))} />
     {activeNode?.status === "approval" && <Row>
       <Action theme={theme} title="批准" disabled={busy} onPress={() => void act("approve")} />
       <Action theme={theme} title="拒绝" danger disabled={busy} onPress={() => void act("reject")} />
@@ -190,8 +185,13 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const migrate = useRpc(importLegacy);
   const [migration, setMigration] = useState("");
   const [showExtras, setShowExtras] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const selection = useWorkspaceAgentSelection(usePaseo(), workspaceId);
+  const preferredAgent = selection?.agentId;
   const [showInputs, setShowInputs] = useState(false);
   const [extraInputs, setExtraInputs] = useState("");
+  const [roundKey, setRoundKey] = useState("");
+  const [artifactInput, setArtifactInput] = useState("");
   const start = useRpc(startRun);
   const snapshot = useQuery({ queryKey: ["workflow-desk", host.id, workspaceId], queryFn: () => getState({ workspaceId }) });
   const refresh = () => { void snapshot.refetch(); };
@@ -202,6 +202,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const draftStart = useRef(draft);
   const [dirty, setDirty] = useState(false);
   const [parentId, setParentId] = useState<string | null>(null);
+  const [observedAgent, setObservedAgent] = useState<string | null>(null);
   const [showParents, setShowParents] = useState(false);
   const restored = useRef(false);
   const request = useRef<{ selection: string; id: string } | null>(null);
@@ -211,9 +212,15 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const projectTemplates = snapshot.data?.projectTemplates ?? [];
   const savedTemplates = snapshot.data?.templates ?? [];
   const projectTemplate = projectTemplates.some((record) => record.id === template?.id);
-  const parents = snapshot.data?.parents ?? [];
-  const parent = parents.find(({ id }) => id === parentId) ?? parents[0];
+  const managed = Boolean(template && template.id === snapshot.data?.acceptanceTemplate);
+  const parents = (snapshot.data?.parents ?? []).filter(({ provider }) => managed || provider === "codex" || provider.startsWith("codex/"));
+  const parent = parents.find(({ id }) => id === parentId)
+    ?? parents.find(({ id }) => id === observedAgent)
+    ?? (managed ? undefined : parents[0]);
 
+  useEffect(() => {
+    if (selection) setTabState({ ...tabState, section: "board" });
+  }, [selection]);
   useEffect(() => {
     if (!snapshot.data || restored.current) return;
     restored.current = true;
@@ -250,13 +257,14 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   }
 
   async function startDraft() {
-    if (!parent) return;
+    if (!parent && !managed) return;
     const saved = template && !dirty ? template : await saveDraft();
     const inputs = extraInputs.split("\n").map((path) => path.trim()).filter(Boolean);
-    const selection = JSON.stringify([saved.id, saved.revision, parent.id, inputs]);
+    const selection = JSON.stringify([saved.id, saved.revision, parent?.id, inputs, roundKey, artifactInput]);
     const runId = request.current?.selection === selection ? request.current.id : newId();
     request.current = { selection, id: runId };
-    const run = await start({ workspaceId, runId, templateId: saved.id, revision: saved.revision, parentId: parent.id, inputs });
+    const run = await start({ workspaceId, runId, templateId: saved.id, revision: saved.revision, parentId: parent?.id ?? null, inputs,
+      roundKey: managed ? roundKey.trim() : undefined, artifact: managed ? artifactInput.trim() || undefined : undefined });
     request.current = null;
     setTabState({ section: "detail", runId: run.id, templateId: saved.id });
   }
@@ -268,7 +276,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         <Row>{(Object.keys(views) as (keyof typeof views)[]).map((view) => {
           const selected = tabState.section === view || (view === "board" && tabState.section === "detail");
           return <Pressable key={view} accessibilityRole="button" accessibilityState={{ selected }}
-            onPress={() => { setError(""); setTabState({ ...tabState, section: view }); }}
+            onPress={() => { setError(""); setTabState({ ...tabState, section: view === "board" && currentRun ? "detail" : view }); }}
             style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 6, backgroundColor: selected ? theme.colors.surface2 : undefined }}>
             <Text style={{ fontSize: 13, fontWeight: selected ? "600" : "400", color: selected ? theme.colors.foreground : theme.colors.foregroundMuted }}>{views[view]}</Text>
           </Pressable>;
@@ -277,9 +285,22 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
       </View>
       {snapshot.error && <Label theme={theme}>{errorText(snapshot.error)}</Label>}
       {error && <Label theme={theme}>{error}</Label>}
-      {tabState.section === "board" && <RunBoard theme={theme} runs={snapshot.data?.runs ?? []} pending={snapshot.isPending}
-        openRun={(id) => setTabState({ ...tabState, section: "detail", runId: id })}
-        openTemplates={() => setTabState({ ...tabState, section: "canvas" })} />}
+      {(tabState.section === "board" || tabState.section === "detail") && <Row>
+        <Action theme={theme} title="会话活动" selected={tabState.section === "board"}
+          onPress={() => setTabState({ ...tabState, section: "board" })} />
+        {currentRun && <Action theme={theme} title="当前流程" selected={tabState.section === "detail"}
+          onPress={() => setTabState({ ...tabState, section: "detail" })} />}
+        <Action theme={theme} title="启用流程控制" onPress={() => setTabState({ ...tabState, section: "canvas" })} />
+        {!!snapshot.data?.runs.length && <Action theme={theme} title={showHistory ? "收起运行" : "切换运行"}
+          onPress={() => setShowHistory(!showHistory)} />}
+      </Row>}
+      {showHistory && (tabState.section === "board" || tabState.section === "detail") && <Row>
+        {snapshot.data?.runs.map((run) => <Action key={run.id} theme={theme} selected={run.id === tabState.runId}
+          title={`${run.template.graph.name} · ${run.id.slice(0, 8)} · ${statusText[run.status]}`}
+          onPress={() => { setTabState({ ...tabState, section: "detail", runId: run.id }); setShowHistory(false); }} />)}
+      </Row>}
+      {tabState.section === "board" && <ActivityBoard key={selection?.revision ?? workspaceId} theme={theme} hostId={host.id}
+        workspaceId={workspaceId} preferredAgent={preferredAgent} navigation={navigation} onRoot={setObservedAgent} />}
       {tabState.section === "canvas" && <>
         {snapshot.data?.projectIssue && <Label theme={theme}>{snapshot.data.projectIssue}</Label>}
         <Row>
@@ -300,16 +321,23 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         </Row>}
         <Row>
           <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 21, fontWeight: "700", flexGrow: 1 }}>{draft.name}</Text>
-          <Action theme={theme} title={template && !dirty ? "运行流程" : "保存并运行"} selected
-            disabled={busy || !parent} onPress={() => void perform(startDraft)} />
+          <Action theme={theme} title={managed ? "登记并执行" : template && !dirty ? "运行流程" : "保存并运行"} selected
+            disabled={busy || (managed ? dirty || !roundKey.trim() || (snapshot.data?.requiresArtifact && !artifactInput.trim()) : !parent)} onPress={() => void perform(startDraft)} />
           <Action theme={theme} title={projectTemplate ? "另存为工作区模板" : "保存模板"} disabled={busy}
             onPress={() => void perform(async () => { await saveDraft(); })} />
           {dirty && <Action theme={theme} title="放弃本次编辑" onPress={() => selectTemplate(template, () => draftStart.current)} />}
         </Row>
         {parent ? <Row>
-          <Label theme={theme} muted>{parent.title}</Label>
-          {parents.length > 1 && <Action theme={theme} title="切换父 Agent" onPress={() => setShowParents(!showParents)} />}
+          <Label theme={theme} muted>{managed ? `回调至 ${parent.title}` : parent.title}</Label>
+          {(managed || parents.length > 1) && <Action theme={theme} title="切换父 Agent" onPress={() => setShowParents(!showParents)} />}
+        </Row> : managed ? <Row>
+          <Label theme={theme} muted>回调保存至轮次摘要</Label>
+          {parents.length > 0 && <Action theme={theme} title="选择回调会话" onPress={() => setShowParents(!showParents)} />}
         </Row> : <Label theme={theme} muted>在当前工作区打开一个 Codex 会话，再运行流程。</Label>}
+        {managed && <>
+          <Field theme={theme} label="设计轮次编号" value={roundKey} onChangeText={setRoundKey} placeholder="例如 Nexum-DDR11" />
+          {snapshot.data?.requiresArtifact && <Field theme={theme} label="候选源包路径" value={artifactInput} onChangeText={setArtifactInput} />}
+        </>}
         {showParents && <Row>{parents.map((value) => <Action theme={theme} key={value.id} title={value.title}
           selected={value.id === parent?.id} onPress={() => { setParentId(value.id); setShowParents(false); }} />)}</Row>}
         <Row><Action theme={theme} title={showInputs ? "收起本次输入" : "指定本次输入"} onPress={() => setShowInputs(!showInputs)} /></Row>
@@ -318,9 +346,8 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         <CanvasEditor key={draft.id} theme={theme} graph={draft} change={changeDraft} />
       </>}
       {tabState.section === "detail" && <>
-        <Row><Action theme={theme} title="返回看板" onPress={() => setTabState({ ...tabState, section: "board" })} /></Row>
         {currentRun
-          ? <RunDetail key={currentRun.id} theme={theme} workspaceId={workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []} />
+          ? <RunDetail key={currentRun.id} theme={theme} workspaceId={currentRun.workspaceId ?? workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []} />
           : <Label theme={theme} muted>{snapshot.isPending ? "正在读取运行…" : "该运行已不可用。"}</Label>}
       </>}
       {tabState.section === "knowledge" && <KnowledgePanel theme={theme} workspaceId={workspaceId} />}

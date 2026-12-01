@@ -26,6 +26,12 @@ export async function git(cwd: string, args: string[]) {
   }
 }
 
+export async function sha256(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 export async function freeze(cwd: string, graph: Graph) {
   const revision = await git(cwd, ["rev-parse", "HEAD"]);
   const instructionsFingerprint = graph.instructions?.trim()
@@ -34,9 +40,7 @@ export async function freeze(cwd: string, graph: Graph) {
   const paths = (graph.inputs ?? []).filter(Boolean);
   const inputs = await Promise.all(paths.map(async (value: string) => {
     const path = await evidencePath(cwd, value);
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(resolve(cwd, path))) hash.update(chunk);
-    return { path, sha256: hash.digest("hex") };
+    return { path, sha256: await sha256(resolve(cwd, path)) };
   }));
   const inputFingerprint = createHash("sha256").update(JSON.stringify({ revision, inputs, graph })).digest("hex");
   return { revision, instructionsFingerprint, inputs, inputFingerprint };

@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { watch, type FSWatcher } from "node:fs";
 import { mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { externalProgressSchema, jobSchema, receiptSchema, type ExecutionSettings, type Job, type Receipt } from "../shared/contracts.ts";
-import { evidencePath } from "./context.ts";
+import { evidencePath, sha256 } from "./context.ts";
 import { documentPath, isMissing, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
 
 const liveStatuses = new Set(["starting", "running", "waiting"]);
@@ -41,10 +41,10 @@ export class Jobs {
   }
 
   async begin(scope: WorkspaceScope, identity: Pick<Job, "id" | "runId" | "nodeId" | "attempt" | "type" | "tool">,
-    config: { profile: ExecutionSettings["commands"][string]; args: string[]; evidence: string[]; timeoutSeconds?: number } | null,
+    config: { profile: ExecutionSettings["commands"][string]; args: string[]; evidence: string[]; timeoutSeconds?: number; authorization?: Job["authorization"] } | null,
     settled: () => void) {
     const directory = join(scope.directory, "job-output", identity.id);
-    const job: Job = { ...identity, directory, startedAt: new Date().toISOString(), status: config ? "starting" : "waiting",
+    const job: Job = { ...identity, directory, authorization: config?.authorization, startedAt: new Date().toISOString(), status: config ? "starting" : "waiting",
       receiptFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.json`) : undefined,
       progressFile: identity.type === "external" ? join(scope.directory, "receipts", `${identity.id}.progress.json`) : undefined };
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -57,7 +57,13 @@ export class Jobs {
       if (!isAbsolute(config.profile.executable)) throw new Error("命令配置必须使用绝对可执行路径。");
       output = await open(join(directory, "stdout.log"), "wx", 0o600);
       errors = await open(join(directory, "stderr.log"), "wx", 0o600);
-      child = spawn(config.profile.executable, [...config.profile.args, ...config.args], {
+      const handoff = join(directory, "handoff.json");
+      const handoffArgs: string[] = [];
+      if (config.authorization) {
+        await saveDocument(handoff, config.authorization, true);
+        handoffArgs.push("--managed-handoff", handoff, createHash("sha256").update(JSON.stringify(config.authorization, null, 2)).digest("hex"));
+      }
+      child = spawn(config.profile.executable, [...config.profile.args, ...handoffArgs, ...config.args], {
         cwd: scope.cwd,
         stdio: ["ignore", output.fd, errors.fd],
         env: { ...process.env, WORKFLOW_JOB_ID: job.id, WORKFLOW_JOB_DIRECTORY: directory },
@@ -65,7 +71,7 @@ export class Jobs {
       });
     } catch (error) {
       await this.put(scope, { ...job, status: "failed", finishedAt: new Date().toISOString(),
-        receipt: { exitCode: null, gate: "fail", summary: String(error), evidence: [] } });
+        receipt: { exitCode: null, gate: "fail", summary: String(error), evidence: [], authorization: config.authorization } });
       return;
     } finally {
       void output?.close().catch(() => {});
@@ -103,14 +109,29 @@ export class Jobs {
       clearTimeout(timeout);
       clearTimeout(killTimer);
       await published.catch(() => {});
-      const evidence = await Promise.all(config.evidence.map((path) => evidencePath(scope.cwd, path).catch(() => null)));
-      const missing = config.evidence.find((_, index) => evidence[index] === null);
+      const checked = await Promise.all(config.evidence.map(async (path) => {
+        try {
+          const relative = await evidencePath(scope.cwd, path);
+          if (config.authorization && resolve(scope.cwd, relative) !== resolve(scope.cwd, path)) return null;
+          return { path: relative, sha256: config.authorization ? await sha256(resolve(scope.cwd, relative)) : undefined };
+        } catch { return null; }
+      }));
+      const evidence = checked.filter((item) => item !== null);
+      const missing = config.evidence.find((_, index) => checked[index] === null);
       const gate = !requested && code === 0 && !missing ? "pass" : "fail";
       const receipt: Receipt = {
         exitCode: code, signal: signal ?? undefined, gate,
-        summary: spawnError || (missing ? `缺少证据：${missing}` : `退出码 ${code ?? signal ?? "未知"}`),
-        evidence: evidence.filter((path): path is string => path !== null),
+        summary: spawnError || (missing && code === 0 ? `缺少证据：${missing}` : `退出码 ${code ?? signal ?? "未知"}`),
+        evidence: evidence.map(({ path }) => path), authorization: config.authorization,
       };
+      if (config.authorization) {
+        receipt.pid = job.pid;
+        receipt.executionHost = job.executionHost;
+        receipt.startedAt = job.startedAt;
+        receipt.evidenceHashes = evidence.flatMap(({ path, sha256 }) => sha256 ? [{ path, sha256 }] : []);
+        receipt.resultSha256 = createHash("sha256").update(JSON.stringify(receiptSchema.parse(receipt))).digest("hex");
+        await saveDocument(join(directory, "receipt.json"), receipt, true);
+      }
       await this.put(scope, { ...job, receipt, finishedAt: new Date().toISOString(),
         status: requested ?? (gate === "pass" ? "completed" : "failed") });
     }).catch((error) => console.error("workflow-desk: job settlement failed", error)).finally(() => {
@@ -124,7 +145,7 @@ export class Jobs {
   async submit(scope: WorkspaceScope, id: string, input: Receipt) {
     return this.serialize(id, async () => {
       const job = await this.get(scope, id);
-      if (!job || job.type !== "external") throw new Error("未登记此工作区的外部作业。");
+      if (!job || job.type !== "external" || job.authorization || input.authorization) throw new Error("此作业不能接收手动回执。");
       const outcome = input.resultSha256
         ? [input.exitCode, input.signal ?? null, input.gate, input.resultSha256.toLowerCase()]
         : input;
@@ -167,6 +188,17 @@ export class Jobs {
   async recover(scope: WorkspaceScope, id: string) {
     const job = await this.get(scope, id);
     if (job?.type === "command" && liveStatuses.has(job.status) && !this.processes.has(id)) {
+      if (job.authorization) {
+        const receipt = await readDocument(join(job.directory, "receipt.json"), receiptSchema);
+        if (receipt?.resultSha256 && JSON.stringify(receipt.authorization) === JSON.stringify(job.authorization)) {
+          const unsigned = { ...receipt, resultSha256: undefined };
+          if (createHash("sha256").update(JSON.stringify(unsigned)).digest("hex") === receipt.resultSha256) {
+            await this.put(scope, { ...job, receipt, finishedAt: new Date().toISOString(),
+              status: receipt.gate === "pass" ? "completed" : "failed" });
+            return;
+          }
+        }
+      }
       await this.put(scope, { ...job, status: "review" });
     }
   }

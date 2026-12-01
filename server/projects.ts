@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { templateSchema } from "../shared/contracts.ts";
+import { acceptanceDefinitionSchema, templateSchema } from "../shared/contracts.ts";
 import { git } from "./context.ts";
 import { validateRunnableGraph } from "./graph.ts";
 import { isMissing } from "./storage.ts";
@@ -15,6 +15,7 @@ const profileSchema = z.object({
   instructions: z.string().max(6000).default(""),
   reports: relativePath.optional(),
   templates: z.array(templateSchema).max(24).default([]),
+  acceptance: acceptanceDefinitionSchema.optional(),
 });
 
 export async function projectProfile(cwd: string) {
@@ -33,6 +34,9 @@ export async function projectProfile(cwd: string) {
     throw new Error("项目工作流模板的 ID 必须唯一。");
   }
   for (const template of profile.templates) validateRunnableGraph(template.graph);
+  if (profile.acceptance && (!profile.reports || !profile.templates.some(({ id }) => id === profile.acceptance?.templateId))) {
+    throw new Error("受管验收需要正式模板和报告目录。");
+  }
   return { ...profile, root, fingerprint: createHash("sha256").update(contents).digest("hex") };
 }
 
@@ -40,3 +44,5 @@ export function inside(root: string, target: string, allowRoot = false): boolean
   const path = relative(root, target);
   return (allowRoot || path !== "") && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
+
+export type ProjectProfile = NonNullable<Awaited<ReturnType<typeof projectProfile>>>;

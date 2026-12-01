@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -53,12 +53,13 @@ export async function listDocuments<S extends z.ZodType>(directory: string, sche
   return results.flatMap((result) => result === null ? [] : [result as z.output<S>]);
 }
 
-export async function saveDocument(path: string, value: unknown): Promise<void> {
+export async function saveDocument(path: string, value: unknown, createOnly = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600, flag: "wx" });
-    await rename(temp, path);
+    if (createOnly) await link(temp, path);
+    else await rename(temp, path);
   } finally {
     await rm(temp, { force: true });
   }

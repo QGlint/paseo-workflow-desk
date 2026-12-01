@@ -11,6 +11,7 @@ import { graphSchema, receiptSchema, type GraphNode, type Graph, type Receipt } 
 import { executionGraph, feedbackFor, validateRunnableGraph } from "../server/graph.ts";
 import { Jobs } from "../server/jobs.ts";
 import { WorkspaceKnowledge } from "../server/knowledge.ts";
+import { reserveRound } from "../server/acceptance.ts";
 import { ProjectBatches } from "../server/project-batches.ts";
 import { projectProfile } from "../server/projects.ts";
 import { saveDocument, type WorkspaceScope } from "../server/storage.ts";
@@ -249,4 +250,79 @@ test("linked worktrees inherit project policy and template inputs freeze indepen
   assert.equal((await engine.listTemplates(linkedScope)).length, 0);
   await assert.rejects(engine.start(linkedScope, paseo, { ...options, inputs: [] }, { commands: {}, maxConcurrent: 1 }, template), /已绑定/);
   await check(() => engine.getRun(linkedScope, run.id), (value) => value?.nodes.some((stage) => stage.status === "approval") ?? false);
+});
+
+test("managed round is unique across checkouts and needs genuine prerequisites and human approval", async (t) => {
+  const { scope, jobs, engine, paseo, notifications } = await setup(t);
+  const git = (...args: string[]) => execFileSync("git", ["-C", scope.cwd, ...args], { stdio: "ignore" });
+  git("init", "-q");
+  await writeFile(join(scope.cwd, "candidate.tar"), "frozen");
+  git("add", "candidate.tar");
+  git("-c", "user.name=Test", "-c", "user.email=local@example.invalid", "commit", "-qm", "candidate");
+  const checkout = join(scope.cwd, "linked");
+  git("worktree", "add", "--detach", checkout);
+  const stages = [node("start", "start"), node("rtl", "external"), node("verify", "external"), node("gate", "join", { notify: true }),
+    node("review", "approval"), node("vivado", "external"), node("end", "end")];
+  const template = { id: randomUUID(), revision: 1,
+    graph: graph(stages, [link("start", "rtl"), link("start", "verify"), link("rtl", "gate"), link("verify", "gate"), link("gate", "review"),
+      link("review", "vivado"), link("vivado", "end")]) };
+  await mkdir(join(scope.cwd, ".paseo"));
+  const runner = join(scope.cwd, ".paseo/runner.mjs");
+  await writeFile(runner, `import { readFileSync, writeFileSync } from "node:fs";
+    const contract = JSON.parse(readFileSync(process.argv[3], "utf8"));
+    writeFileSync(contract.outputDirectory + "/result.json", JSON.stringify(contract));
+  `);
+  await writeFile(join(scope.cwd, ".paseo/workflow-desk.json"), JSON.stringify({
+    version: 1, name: "Managed", reports: "reports", templates: [template],
+    acceptance: { templateId: template.id, executor: process.execPath, runner: ".paseo/runner.mjs", configuration: { part: "xc7" },
+      requiresArtifact: true, stages: {
+        rtl: { mode: "rtl", evidence: ["result.json"] }, verify: { mode: "verify", evidence: ["result.json"] },
+        vivado: { mode: "estimate", evidence: ["result.json"], prerequisites: ["rtl", "verify"], approval: "review" },
+      } },
+  }));
+  const profile = (await projectProfile(scope.cwd))!;
+  const linkedScope = { id: "other-workspace", cwd: checkout, directory: join(scope.cwd, "other-state") };
+  const request = { roundKey: "Nexum-DDR11", artifact: "candidate.tar", parentId: "parent" };
+  const [first, second] = await Promise.all([reserveRound(scope, profile, template, request),
+    reserveRound(linkedScope, profile, template, { ...request, parentId: "another-chat" })]);
+  assert.equal(first.id, second.id);
+  assert.equal(first.workspaceId, second.workspaceId);
+  assert.equal(first.acceptance.policy.agentsCommit, undefined);
+  await writeFile(join(checkout, "candidate.tar"), "changed candidate");
+  await assert.rejects(reserveRound(linkedScope, profile, template, request), /已绑定/);
+
+  const owner = first.workspaceId === scope.id ? scope : linkedScope;
+  if (owner === linkedScope) await writeFile(join(checkout, "candidate.tar"), "frozen");
+  const result = await engine.start(owner, paseo, { runId: first.id, templateId: template.id, parentId: first.parentId,
+    revision: template.revision, inputs: first.inputs }, { maxConcurrent: 2, commands: {} }, template, first);
+  const gate = await check(() => engine.getRun(owner, result.id), (value) => value?.nodes.some((stage) => stage.status === "approval") ?? false);
+  assert.equal(gate?.nodes.find(({ id }) => id === "vivado")?.status, "pending");
+  assert.equal(notifications.length, 0);
+  const preflight = await jobs.list(owner);
+  assert.equal(preflight.length, 2);
+  const rtl = preflight.find((job) => job.nodeId === "rtl")!;
+  assert.equal(rtl.receipt?.authorization?.roundId, first.id);
+  assert.equal(rtl.receipt?.authorization?.configuration.part, "xc7");
+  await assert.rejects(jobs.submit(owner, rtl.id, { gate: "pass", exitCode: 0, summary: "forged", evidence: [] }), /手动回执/);
+
+  // Replacing an accepted receipt's evidence prevents the final process from launching.
+  const evidence = join(owner.cwd, rtl.receipt!.evidence[0]);
+  const original = await readFile(evidence);
+  await writeFile(evidence, "tampered");
+  await engine.control(owner, paseo, result.id, "approve", "review");
+  const uncertain = await check(() => engine.getRun(owner, result.id), (value) => value?.status === "review");
+  assert.match(uncertain?.nodes.find(({ id }) => id === "vivado")?.issue ?? "", /前置回执证据已变化/);
+  assert.equal((await jobs.list(owner)).length, 2);
+  await writeFile(evidence, original);
+  await engine.control(owner, paseo, result.id, "retry", "vivado");
+  await check(() => engine.getRun(owner, result.id), (value) => value?.notifications.round === "sent");
+  const final = (await jobs.list(owner)).find(({ nodeId }) => nodeId === "vivado")!;
+  assert.equal(final.receipt?.authorization?.prerequisites.length, 2);
+  assert.equal(final.receipt?.authorization?.approval?.nodeId, "review");
+  assert.equal(notifications.length, 1);
+
+  const restarted = new Workflows(jobs, () => {});
+  t.after(() => restarted.stop());
+  await restarted.recover(owner, paseo, result.id);
+  assert.equal(notifications.length, 1);
 });

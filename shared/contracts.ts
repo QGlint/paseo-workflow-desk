@@ -63,6 +63,7 @@ export const runNodeSchema = z.object({
   output: z.string().optional(),
   issue: z.string().optional(),
   evidence: z.array(z.string()).default([]),
+  approvedAt: z.string().optional(),
 });
 export const commandProfileSchema = z.object({
   executable: z.string().trim().min(1).max(4096),
@@ -79,15 +80,51 @@ export const preferences = defineSettings({
   }),
 });
 export type ExecutionSettings = z.infer<typeof preferences.schema>;
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export const policyRevisionSchema = z.object({
+  fingerprint: digest,
+  agentsCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
+});
+export const frozenContextSchema = z.object({ revision: z.string().nullable(), instructionsFingerprint: z.string().optional(),
+  inputFingerprint: z.string(), inputs: z.array(z.object({ path: z.string(), sha256: z.string() })) });
+export const roundKeySchema = z.string().trim().min(1).max(120)
+  .refine((value) => /^[\p{L}\p{N}][\p{L}\p{N}._/-]*$/u.test(value), "轮次编号只允许字母、数字和 . _ / -");
+export const authorizationSchema = z.object({
+  roundId: uuid, roundKey: roundKeySchema, runId: uuid, nodeId: id, jobId: uuid, attempt: z.number().int().positive(),
+  mode: id, configuration: z.record(z.string(), z.string()), candidate: frozenContextSchema, policy: policyRevisionSchema,
+  runnerSha256: digest, artifact: z.string(), outputDirectory: z.string(),
+  prerequisites: z.array(z.object({ nodeId: id, jobId: uuid, resultSha256: digest })),
+  approval: z.object({ nodeId: id, decidedAt: z.string() }).optional(),
+});
+const acceptanceStageSchema = z.object({
+  mode: z.string().regex(/^[a-z][a-z0-9_-]*$/),
+  evidence: z.array(z.string()).min(1).max(16),
+  prerequisites: z.array(id).max(16).default([]),
+  approval: id.optional(),
+  timeoutSeconds: z.number().int().min(1).max(86400).optional(),
+});
+export const acceptanceDefinitionSchema = z.object({
+  templateId: uuid, executor: z.string().min(1).max(4096), runner: z.string().min(1).max(512),
+  configuration: z.record(z.string(), z.string()),
+  agentsCommit: policyRevisionSchema.shape.agentsCommit,
+  stages: z.record(z.string(), acceptanceStageSchema),
+  requiresArtifact: z.boolean().default(false),
+});
+export const acceptanceSchema = z.object({
+  key: roundKeySchema, artifact: z.string(), runner: z.string(), runnerSha256: digest, reports: z.string(),
+  policy: policyRevisionSchema, definition: acceptanceDefinitionSchema,
+});
 export const runSchema = z.object({
   id: uuid,
-  parentId: id,
+  parentId: id.nullable(),
+  workspaceId: id.optional(),
+  acceptance: acceptanceSchema.optional(),
   provider: z.string(),
   modeId: z.string().optional(),
   thinkingOptionId: z.string().optional(),
   template: templateSchema,
   requestedInputs: z.array(z.string()).default([]),
-  context: z.object({ revision: z.string().nullable(), instructionsFingerprint: z.string().optional(), inputFingerprint: z.string(), inputs: z.array(z.object({ path: z.string(), sha256: z.string() })) }).optional(),
+  context: frozenContextSchema.optional(),
   commandProfiles: z.record(z.string(), commandProfileSchema).default({}),
   parallelism: z.number().int().min(1).max(16).default(2),
   notifications: z.record(z.string(), z.enum(["sending", "sent", "review"])).default({}),
@@ -109,6 +146,8 @@ export const receiptSchema = z.object({
   executionHost: z.string().max(256).optional(),
   pid: z.number().int().positive().optional(),
   startedAt: z.iso.datetime().optional(),
+  authorization: authorizationSchema.optional(),
+  evidenceHashes: z.array(z.object({ path: z.string(), sha256: digest })).optional(),
 });
 export const externalProgressSchema = receiptSchema.pick({ pid: true, executionHost: true, startedAt: true }).required();
 export const jobSchema = z.object({
@@ -117,6 +156,7 @@ export const jobSchema = z.object({
   status: z.enum(["starting", "running", "waiting", "completed", "failed", "canceled", "timed_out", "review"]),
   startedAt: z.string(), finishedAt: z.string().optional(),
   pid: z.number().int().positive().optional(), executionHost: z.string().optional(),
+  authorization: authorizationSchema.optional(),
   receipt: receiptSchema.optional(), digest: z.string().optional(), directory: z.string(), receiptFile: z.string().optional(), progressFile: z.string().optional(),
 });
 export const nodeIdentity = z.object({ workspaceId: id, runId: uuid, nodeId: id, attempt: z.number().int().positive() });
@@ -125,7 +165,8 @@ export const nodeMetadataKey = "workflow-desk.node";
 export const workspaceState = defineRpc({
   name: "workspace.state", input: scope,
   output: z.object({
-    templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
+    templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(),
+    acceptanceTemplate: uuid.optional(), requiresArtifact: z.boolean().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
     parents: z.array(z.object({ id, title: z.string(), provider: z.string() })),
   }),
 });
@@ -139,7 +180,8 @@ export const saveTemplate = defineRpc({
 });
 export const startRun = defineRpc({
   name: "run.start",
-  input: scope.extend({ runId: uuid, templateId: uuid, revision: z.number().int().positive(), parentId: id, inputs: z.array(z.string().min(1).max(512)).max(32).optional() }),
+  input: scope.extend({ runId: uuid, templateId: uuid, revision: z.number().int().positive(), parentId: id.nullable(), inputs: z.array(z.string().min(1).max(512)).max(32).optional(),
+    roundKey: roundKeySchema.optional(), artifact: z.string().min(1).max(512).optional() }),
   output: runSchema,
 });
 export const controlRun = defineRpc({

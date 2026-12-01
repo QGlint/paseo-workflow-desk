@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
@@ -5,14 +6,15 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
   cancelJob, captureKnowledge, captureSchema, controlRun, importLegacy, nodeIdentity, nodeMetadataKey,
-  preferences, readEvidence, readJob, recallKnowledge, recallSchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
+  preferences, readEvidence, readJob, recallKnowledge, recallSchema, roundKeySchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
 } from "./shared/contracts.ts";
+import { listRounds, reserveRound } from "./server/acceptance.ts";
 import { evidencePath } from "./server/context.ts";
 import { Jobs } from "./server/jobs.ts";
 import { WorkspaceKnowledge } from "./server/knowledge.ts";
 import { importLegacyWorkspace } from "./server/migration.ts";
 import { batchRequest, ProjectBatches } from "./server/project-batches.ts";
-import { projectProfile } from "./server/projects.ts";
+import { projectProfile, type ProjectProfile } from "./server/projects.ts";
 import { scopeForDirectory, workspaceScope, type WorkspaceScope } from "./server/storage.ts";
 import { isCodex, Workflows } from "./server/workflow.ts";
 
@@ -20,7 +22,13 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
   const knowledge = new WorkspaceKnowledge();
   const subscriptions = new Map<string, Set<() => void>>();
-  const notify = (workspaceId: string) => { for (const change of subscriptions.get(workspaceId) ?? []) change(); };
+  const projectByWorkspace = new Map<string, string>();
+  const notify = (workspaceId: string) => {
+    const root = projectByWorkspace.get(workspaceId);
+    for (const [id, listeners] of subscriptions) {
+      if (id === workspaceId || (root && projectByWorkspace.get(id) === root)) for (const change of listeners) change();
+    }
+  };
   const jobs = new Jobs((scope) => notify(scope.id));
   const workflows = new Workflows(jobs, notify);
   const batches = new ProjectBatches();
@@ -68,7 +76,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   async function projectForAgent(agent: { workspaceId: string | null; provider: string }, paseo: PaseoApi) {
-    if (!agent.workspaceId || !isCodex(agent.provider)) return null;
+    if (!agent.workspaceId) return null;
     const scope = await workspaceScope(paseo, agent.workspaceId);
     const profile = await projectProfile(scope.cwd);
     return profile && { scope, profile };
@@ -81,14 +89,43 @@ export default function contribute(server: PluginServerContext) {
     return project;
   }
 
-  const runRequest = startRun.input.omit({ workspaceId: true, parentId: true });
-  async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string }) {
+  const runRequest = startRun.input.omit({ workspaceId: true, parentId: true }).extend({ runId: z.string().uuid().optional() });
+  const batchToolInput = batchRequest.partial().extend({ roundKey: roundKeySchema.optional(), artifact: z.string().max(512).optional() });
+
+  function roundScope(round: { workspaceId: string; cwd: string }) {
+    return scopeForDirectory(round.workspaceId, round.cwd);
+  }
+
+  async function relatedRounds(scope: WorkspaceScope, profile: ProjectProfile | null) {
+    return profile?.acceptance ? listRounds(scope, profile) : [];
+  }
+
+  async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string | null }) {
     const config = await settings.read();
     if (config.status !== "ready") throw new Error(config.error);
     const { profile } = await readProject(scope.cwd);
     const template = profile?.templates.find(({ id }) => id === options.templateId);
+    if (profile && template && profile.acceptance?.templateId === template.id) {
+      if (options.revision !== template.revision) throw new Error("受管模板版本已经变化。");
+      if (options.parentId) {
+        const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
+        if (!agent || agent.archivedAt || agent.workspaceId !== scope.id) throw new Error("请选择当前工作区的回调会话。");
+      }
+      const round = await reserveRound(scope, profile, template, options);
+      const target = roundScope(round);
+      projectByWorkspace.set(target.id, profile.root);
+      const existing = await workflows.getRun(target, round.id);
+      if (existing) {
+        await observe(target, paseo);
+        return (await workflows.getRun(target, round.id)) ?? existing;
+      }
+      await observe(target, paseo);
+      return workflows.start(target, paseo, { runId: round.id, templateId: round.template.id,
+        revision: round.template.revision, parentId: round.parentId, inputs: round.inputs }, config.values, round.template, round);
+    }
+    if (options.roundKey || options.artifact) throw new Error("只有项目受管模板可以登记设计轮次和候选源包。");
     await observe(scope, paseo);
-    return workflows.start(scope, paseo, options, config.values, template);
+    return workflows.start(scope, paseo, { ...options, runId: options.runId ?? randomUUID() }, config.values, template);
   }
 
   const projectTools = [
@@ -98,13 +135,15 @@ export default function contribute(server: PluginServerContext) {
       input: z.object({}),
       execute: async (_input, { agent, paseo }) => {
         const { profile } = await requireProject(agent, paseo);
-        return { structuredContent: { project: profile.name, templates: profile.templates.map(({ id, revision, graph }) =>
-          ({ id, revision, name: graph.name, stages: graph.nodes.map(({ data }) => data.label) })) } };
+        return { structuredContent: { project: profile.name, templates: profile.templates.map(({ id, revision, graph }) => ({
+          id, revision, name: graph.name, stages: graph.nodes.map(({ data }) => data.label),
+          managed: id === profile.acceptance?.templateId, requiresArtifact: id === profile.acceptance?.templateId && profile.acceptance.requiresArtifact,
+        })) } };
       },
     }),
     defineAgentTool({
       name: "wf_start_template",
-      description: "Start a project template after the user requests it. Use the current chat as parent and reuse runId on retry.",
+      description: "Start a requested project template. For a managed template, supply the stable design roundKey and the declared artifact. Keep roundKey unchanged on retry.",
       input: runRequest,
       execute: async (input, { agent, paseo }) => {
         const { scope, profile } = await requireProject(agent, paseo);
@@ -120,12 +159,14 @@ export default function contribute(server: PluginServerContext) {
       description: "Inspect a workflow that belongs to this chat, including pending approvals, evidence and external receipt destinations.",
       input: z.object({ runId: z.string().uuid() }),
       execute: async ({ runId }, { agent, paseo }) => {
-        const { scope } = await requireProject(agent, paseo);
-        const run = await workflows.getRun(scope, runId);
-        if (!run || run.parentId !== agent.id) throw new Error("当前会话没有这个运行。");
-        const work = await jobs.list(scope);
+        const { scope, profile } = await requireProject(agent, paseo);
+        const round = (await relatedRounds(scope, profile)).find((record) => record.id === runId);
+        const target = round ? roundScope(round) : scope;
+        const run = await workflows.getRun(target, runId);
+        if (!run || (!round && run.parentId !== agent.id)) throw new Error("当前会话没有这个运行。");
+        const work = await jobs.list(target);
         return { structuredContent: {
-          id: run.id, status: run.status, context: run.context,
+          id: run.id, status: run.status, context: run.context, roundKey: run.acceptance?.key,
           nodes: run.nodes.map(({ id, status, issue, evidence, attempts }) => {
             const job = work.find(({ id: jobId }) => jobId === attempts.at(-1)?.jobId);
             const definition = run.template.graph.nodes.find((node) => node.id === id);
@@ -145,18 +186,26 @@ export default function contribute(server: PluginServerContext) {
         const { scope } = await requireProject(agent, paseo);
         const current = await workflows.getRun(scope, runId);
         if (!current || current.parentId !== agent.id) throw new Error("当前会话没有这个运行。");
+        if (current.acceptance) throw new Error("此审批需要用户在工作流台的画板上直接确认。");
         const run = await workflows.control(scope, paseo, runId, action, nodeId);
         return { structuredContent: { id: run.id, status: run.status } };
       },
     }),
     defineAgentTool({
       name: "wf_batch_create",
-      description: "Register all expected jobs before launching a standalone acceptance round. Returns report directories and receipt paths. Reuse batchId on retry.",
-      input: batchRequest,
+      description: "Register project work outside the workbench. Managed projects require a design roundKey and candidate artifact. Other projects register a standalone batch with batchId, configuration and members.",
+      input: batchToolInput,
       execute: async (input, { agent, paseo }) => {
         const { scope, profile } = await requireProject(agent, paseo);
-        if (!profile.reports || agent.metadata[nodeMetadataKey]) throw new Error("当前项目会话未启用独立作业轮次。");
-        const batch = await batches.create(scope, agent.id, profile.fingerprint, profile.reports, input);
+        if (!profile.reports || agent.metadata[nodeMetadataKey]) throw new Error("当前项目会话未启用作业轮次。");
+        if (profile.acceptance) {
+          if (input.configuration !== undefined || input.members !== undefined) throw new Error("受管模式的配置与成员由项目模板固定。");
+          const template = profile.templates.find(({ id }) => id === profile.acceptance?.templateId)!;
+          const run = await startInWorkspace(scope, paseo, { templateId: template.id, revision: template.revision,
+            roundKey: input.roundKey, artifact: input.artifact, inputs: input.inputs, parentId: agent.id });
+          return { structuredContent: { roundId: run.id, name: run.template.graph.name, status: run.status } };
+        }
+        const batch = await batches.create(scope, agent.id, profile.fingerprint, profile.reports, batchRequest.parse(input));
         batches.observe(scope, paseo);
         return { structuredContent: { ...batch, manifestFile: join(dirname(batch.summaryFile), "paseo-batch.json") } };
       },
@@ -166,8 +215,11 @@ export default function contribute(server: PluginServerContext) {
       description: "Read the current chat's standalone batch status and its final gate counts. Use the callback or read the summary once; do not poll.",
       input: z.object({ batchId: z.string().uuid() }),
       execute: async ({ batchId }, { agent, paseo }) => {
-        const { scope } = await requireProject(agent, paseo);
-        return { structuredContent: await batches.status(scope, agent.id, batchId) };
+        const { scope, profile } = await requireProject(agent, paseo);
+        const round = (await relatedRounds(scope, profile)).find(({ id }) => id === batchId);
+        if (!round) return { structuredContent: await batches.status(scope, agent.id, batchId) };
+        const run = await workflows.getRun(roundScope(round), batchId);
+        return { structuredContent: { roundId: batchId, name: round.template.graph.name, status: run?.status ?? "registered" } };
       },
     }),
   ];
@@ -187,7 +239,9 @@ export default function contribute(server: PluginServerContext) {
           ...(request.appendSystemPrompt ?? []),
           `Workflow Desk project policy, version fingerprint ${project.profile.fingerprint}.
 ${project.profile.instructions}`,
-          "For ordinary chats, register long acceptance jobs together with wf_batch_create before launching them. A matching plugin callback points to one on-disk summary. Read it once, and inspect the first failed evidence only if needed. Use wf_project_templates and wf_start_template only when the user requests a complete workflow. Do not start the workflow by default.",
+          project.profile.acceptance
+            ? "Start a managed acceptance only on user request. wf_batch_create and wf_start_template share the same design roundKey. Supply the explicit round ID and artifact. The host owns scheduled jobs and the board owns human approvals. Read the final summary once."
+            : "Register long jobs together with wf_batch_create before launching them. Read the single completion summary once. Start the workflow only on user request.",
         ] };
       }
       const scope = scopeForDirectory(request.workspaceId, await realpath(request.cwd));
@@ -227,14 +281,27 @@ ${project.profile.instructions}`,
       workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), paseo.agents.list(), readProject(scope.cwd),
     ]);
     if (profile?.reports) batches.observe(scope, paseo);
+    if (profile?.acceptance) projectByWorkspace.set(scope.id, profile.root);
+    const related = (await relatedRounds(scope, profile)).filter((round) => round.workspaceId !== workspaceId);
+    await Promise.all(related.map(async (round) => {
+      const original = roundScope(round);
+      if (profile) projectByWorkspace.set(original.id, profile.root);
+      const run = await workflows.getRun(original, round.id);
+      if (!run) return;
+      await workflows.recover(original, paseo, round.id);
+      runs.push((await workflows.getRun(original, round.id)) ?? run);
+      work.push(...(await jobs.list(original)).filter((job) => job.runId === run.id));
+    }));
     return {
       projectTemplates: profile?.templates ?? [],
       projectIssue: issue,
+      acceptanceTemplate: profile?.acceptance?.templateId,
+      requiresArtifact: profile?.acceptance?.requiresArtifact,
       templates: templates.sort((a, b) => a.graph.name.localeCompare(b.graph.name)),
       runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       jobs: work.sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
       parents: agents.entries.map(({ agent }) => agent)
-        .filter((agent) => agent.workspaceId === workspaceId && isCodex(agent.provider) && !agent.archivedAt && !agent.metadata?.[nodeMetadataKey])
+        .filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && !agent.metadata?.[nodeMetadataKey])
         .map((agent) => ({ id: agent.id, title: agent.title || agent.id, provider: agent.provider })),
     };
   });
