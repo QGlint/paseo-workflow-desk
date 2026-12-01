@@ -3,8 +3,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
-import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
+import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, reviewReceipt, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
   type Graph, type Job, type Run, type Template } from "../shared/contracts.ts";
+import { effectiveReceipt } from "../shared/receipt-outcome.ts";
 import { ActivityBoard } from "./activity.tsx";
 import { useWorkspaceAgentSelection } from "./selection.ts";
 import { CanvasEditor, GraphCanvas, initialGraph, starterGraph } from "./canvas.tsx";
@@ -23,7 +24,10 @@ function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelPro
   const read = useRpc(readJob);
   const cancel = useRpc(cancelJob);
   const submit = useRpc(submitReceipt);
+  const review = useRpc(reviewReceipt);
+  const result = effectiveReceipt(job);
   const [receipt, setReceipt] = useState("");
+  const [reviewing, setReviewing] = useState(false);
   const [page, setPage] = useState<{ file: "stdout.log" | "stderr.log"; text: string; offset: number; complete: boolean } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -45,12 +49,27 @@ function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelPro
   return <Box theme={theme}>
     <Label theme={theme} strong>{job.tool} · {statusText[job.status]}</Label>
     <Label theme={theme}>{`作业 ${job.id}`}</Label>
-    <Label theme={theme}>{`主机 ${job.executionHost ?? "—"} · PID ${job.pid ?? "—"} · 退出码 ${job.receipt?.exitCode ?? "—"}`}</Label>
+    <Label theme={theme}>{`主机 ${job.executionHost ?? "—"} · PID ${job.pid ?? "—"}`}</Label>
     {job.startedAt && <Label theme={theme} muted>{job.startedAt}</Label>}
-    {job.receipt && <>
-      <Label theme={theme}>{job.receipt.summary}</Label>
-      {job.receipt.firstFailure && <Text selectable style={{ color: theme.colors.statusDanger }}>{job.receipt.firstFailure}</Text>}
-      {job.receipt.evidence.map((path) => <Text key={path} selectable style={{ color: theme.colors.foreground }}>{path}</Text>)}
+    {result && <>
+      <Label theme={theme}>{`验收门禁 ${{ pass: "通过", fail: "失败", unknown: "待核对" }[result.gate]}`}</Label>
+      <Label theme={theme}>{`${result.processName ?? "工具"}退出 ${result.exitCode ?? result.signal ?? "未取得退出码"}${result.exitCode !== null && result.signal ? ` · ${result.signal}` : ""}`}</Label>
+      {result.supervisor && <Label theme={theme} muted>{`外层执行器退出 ${result.supervisor.exitCode ?? "未取得退出码"}${result.supervisor.signal ? ` · ${result.supervisor.signal}` : ""}`}</Label>}
+      <Label theme={theme}>{result.summary}</Label>
+      {result.firstFailure && <Text selectable style={{ color: theme.colors.statusDanger }}>{result.firstFailure}</Text>}
+      {result.evidence.map((path) => <Text key={path} selectable style={{ color: theme.colors.foreground }}>{path}</Text>)}
+      {job.receiptReview && <Label theme={theme} muted>{`复核于 ${job.receiptReview.reviewedAt} · 原始回执退出码 ${job.receipt?.exitCode ?? "—"} · 原门禁 ${job.receipt?.gate}`}</Label>}
+    </>}
+    {job.type === "external" && result && ["failed", "review"].includes(job.status) && <>
+      <Action theme={theme} title={reviewing ? "收起复核" : "核对回执"}
+        onPress={() => { if (!reviewing) setReceipt(JSON.stringify(result, null, 2)); setReviewing(!reviewing); }} />
+      {reviewing && <>
+        <Field theme={theme} label="复核回执 JSON" multiline value={receipt} onChangeText={setReceipt} />
+        <Action theme={theme} title="保存复核" disabled={busy} onPress={() => void perform(async () => {
+          await review({ workspaceId, jobId: job.id, receipt: receiptSchema.parse(JSON.parse(receipt)) });
+          setReviewing(false);
+        })} />
+      </>}
     </>}
     {job.type === "command" && <Row>
       <Action theme={theme} title="标准输出" disabled={busy} onPress={() => readPage("stdout.log")} />
@@ -58,7 +77,7 @@ function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelPro
       {job.status === "running" && <Action theme={theme} title="取消作业" danger disabled={busy}
         onPress={() => void perform(async () => { await cancel({ workspaceId, jobId: job.id }); })} />}
     </Row>}
-    {job.status === "waiting" && <>
+    {job.type === "external" && ["waiting", "running"].includes(job.status) && <>
       <Label theme={theme} muted>外部作业交接文件</Label>
       <Text selectable style={{ color: theme.colors.foreground }}>{job.directory}/handoff.json</Text>
       <Label theme={theme} muted>退出回执路径</Label>

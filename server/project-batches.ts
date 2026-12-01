@@ -1,3 +1,4 @@
+import { receiptOutcome } from "../shared/receipt-outcome.ts";
 import { createHash } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -156,7 +157,7 @@ export class ProjectBatches {
             const evidence = await Promise.all(receipt.evidence.map((value) => evidencePath(scope.cwd, value)));
             const firstFailure = receipt.firstFailure && await evidencePath(scope.cwd, receipt.firstFailure);
             const digest = createHash("sha256").update(JSON.stringify({ ...receipt, evidence, firstFailure })).digest("hex");
-            return { name: member.name, receiptFile: physical, ...receipt, evidence, firstFailure, digest };
+            return { name: member.name, receiptFile: physical, ...receipt, evidence, firstFailure, digest, status: receiptOutcome(receipt) };
           }));
         } catch (error) {
           const firstError = String(error).slice(0, 4000);
@@ -165,8 +166,8 @@ export class ProjectBatches {
         }
         if (receipts.some((receipt) => receipt === null)) return;
         const jobs = receipts.filter((receipt) => receipt !== null);
-        const failedJobs = jobs.filter((job) => job.gate === "fail" || (job.exitCode !== null && job.exitCode !== 0) || job.signal);
-        const passed = jobs.filter((job) => job.exitCode === 0 && job.gate === "pass" && !job.signal).length;
+        const failedJobs = jobs.filter((job) => job.status === "failed");
+        const passed = jobs.filter((job) => job.status === "completed").length;
         const failed = failedJobs.length;
         const unknown = jobs.length - passed - failed;
         const firstFailure = failedJobs.length

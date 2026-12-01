@@ -6,8 +6,9 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
   cancelJob, captureKnowledge, captureSchema, controlRun, importLegacy, nodeIdentity, nodeMetadataKey,
-  preferences, readEvidence, readJob, recallKnowledge, recallSchema, roundKeySchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
+  preferences, readEvidence, readJob, recallKnowledge, recallSchema, reviewReceipt, roundKeySchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
 } from "./shared/contracts.ts";
+import { effectiveReceipt, projectJob } from "./shared/receipt-outcome.ts";
 import { listRounds, reserveRound } from "./server/acceptance.ts";
 import { evidencePath } from "./server/context.ts";
 import { Jobs } from "./server/jobs.ts";
@@ -168,11 +169,14 @@ export default function contribute(server: PluginServerContext) {
         return { structuredContent: {
           id: run.id, status: run.status, context: run.context, roundKey: run.acceptance?.key,
           nodes: run.nodes.map(({ id, status, issue, evidence, attempts }) => {
-            const job = work.find(({ id: jobId }) => jobId === attempts.at(-1)?.jobId);
+            const raw = work.find(({ id: jobId }) => jobId === attempts.at(-1)?.jobId);
+            const job = raw && projectJob(raw, run);
             const definition = run.template.graph.nodes.find((node) => node.id === id);
+            const receipt = effectiveReceipt(job);
             return { id, label: definition?.data.label, status, issue, evidence, job: job && {
               id: job.id, status: job.status, instructions: definition?.data.content,
-              directory: job.directory, receiptFile: job.receiptFile,
+              directory: job.directory, receiptFile: job.receiptFile, gate: receipt?.gate,
+              processName: receipt?.processName, exitCode: receipt?.exitCode, signal: receipt?.signal, supervisor: receipt?.supervisor,
             } };
           }),
         } };
@@ -292,6 +296,7 @@ ${project.profile.instructions}`,
       runs.push((await workflows.getRun(original, round.id)) ?? run);
       work.push(...(await jobs.list(original)).filter((job) => job.runId === run.id));
     }));
+    const runsById = new Map(runs.map((run) => [run.id, run]));
     return {
       projectTemplates: profile?.templates ?? [],
       projectIssue: issue,
@@ -299,7 +304,7 @@ ${project.profile.instructions}`,
       requiresArtifact: profile?.acceptance?.requiresArtifact,
       templates: templates.sort((a, b) => a.graph.name.localeCompare(b.graph.name)),
       runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-      jobs: work.sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
+      jobs: work.map((job) => projectJob(job, runsById.get(job.runId))).sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
       parents: agents.entries.map(({ agent }) => agent)
         .filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && !agent.metadata?.[nodeMetadataKey])
         .map((agent) => ({ id: agent.id, title: agent.title || agent.id, provider: agent.provider })),
@@ -348,8 +353,10 @@ ${project.profile.instructions}`,
     await observe(scope, paseo);
     const job = await jobs.submit(scope, jobId, receipt);
     workflows.queuePump(scope, paseo, job.runId);
-    return job;
+    return projectJob(job, (await workflows.getRun(scope, job.runId)) ?? undefined);
   });
+  server.handle(reviewReceipt, async ({ workspaceId, jobId, receipt }, { paseo }) =>
+    workflows.reviewExternal(await workspaceScope(paseo, workspaceId), jobId, receipt));
   server.handle(importLegacy, async ({ workspaceId }, { paseo }) => {
     const result = await importLegacyWorkspace(await workspaceScope(paseo, workspaceId));
     notify(workspaceId);

@@ -203,7 +203,7 @@ test("ordinary chat batches wait for all members, reject other recipients, and r
   const resumed = new ProjectBatches();
   t.after(() => Promise.all([first.stop(), resumed.stop()]));
   await writeFile(join(scope.cwd, "config.txt"), "xc7");
-  const input = { batchId: randomUUID(), label: "Independent", configuration: "xc7", members: ["rtl", "simulation"], inputs: ["config.txt"] };
+  const input = { batchId: randomUUID(), label: "Independent", configuration: "xc7", members: ["rtl", "simulation", "wrapped-tool"], inputs: ["config.txt"] };
   const batch = await first.create(scope, "parent", "policy", "reports", input);
   assert.deepEqual(await first.create(scope, "parent", "policy", "reports", input), batch);
   await assert.rejects(first.create(scope, "other", "policy", "reports", input), /已绑定/);
@@ -213,13 +213,16 @@ test("ordinary chat batches wait for all members, reject other recipients, and r
   assert.equal(notifications.length, 0);
   await first.stop();
   await saveDocument(batch.members[1].receiptFile, { exitCode: 7, gate: "fail", summary: "sim", evidence: ["config.txt"], firstFailure: "config.txt" });
+  await resumed.scan(scope, paseo);
+  assert.equal(notifications.length, 0);
+  await saveDocument(batch.members[2].receiptFile, { exitCode: null, supervisor: { exitCode: 143 }, gate: "pass", summary: "Wrapped tool" });
   await Promise.all([resumed.scan(scope, paseo), resumed.scan(scope, paseo)]);
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0].split("\n").length, 3);
   assert.equal(notifications[0].split("\n")[2], batch.summaryFile);
   const result = await resumed.status(scope, "parent", input.batchId);
   assert.equal(result.batch.status, "sent");
-  assert.deepEqual(result.summary, { batchId: input.batchId, passed: 1, failed: 1, unknown: 0, firstFailure: "config.txt" });
+  assert.deepEqual(result.summary, { batchId: input.batchId, passed: 1, failed: 1, unknown: 1, firstFailure: "config.txt" });
   await resumed.scan(scope, paseo);
   assert.equal(notifications.length, 1);
 });
@@ -325,4 +328,79 @@ test("managed round is unique across checkouts and needs genuine prerequisites a
   t.after(() => restarted.stop());
   await restarted.recover(owner, paseo, result.id);
   assert.equal(notifications.length, 1);
+});
+
+test("supervisor status stays separate from tool exit and gate status", async (t) => {
+  const { scope, jobs } = await setup(t);
+  const runId = randomUUID();
+  const supervisor = { exitCode: 143, signal: "SIGTERM" };
+  for (const [exitCode, gate, status] of [
+    [null, "pass", "review"], [0, "pass", "completed"], [7, "pass", "failed"],
+    [0, "fail", "failed"], [null, "unknown", "review"],
+  ] as const) {
+    const id = randomUUID();
+    await jobs.begin(scope, { id, runId, nodeId: "tool", attempt: 1, type: "external", tool: "mock" }, null, () => {});
+    const result = await jobs.submit(scope, id, { exitCode, processName: "xrun", supervisor, gate, summary: "Checked",
+      evidence: [], resultSha256: "1".repeat(64) });
+    assert.equal(result.status, status);
+    assert.deepEqual(result.receipt?.supervisor, supervisor);
+    assert.equal(result.receipt?.exitCode, exitCode);
+  }
+});
+
+test("reassessment preserves the original receipt, invalidates the failed join, and never resends its callback", async (t) => {
+  const { scope, engine, jobs, paseo, notifications } = await setup(t);
+  await writeFile(join(scope.cwd, "acceptance.json"), '{"passed":true}');
+  const template = await engine.writeTemplate(scope, graph([
+    node("start", "start"), node("xrun", "external"), node("oa", "external"), node("joint", "join", { notify: true }), node("end", "end"),
+  ], [link("start", "xrun"), link("start", "oa"), link("xrun", "joint"), link("oa", "joint"), link("joint", "end")]));
+  const run = await engine.start(scope, paseo, { runId: randomUUID(), templateId: template.id, revision: 1, parentId: "parent" },
+    { maxConcurrent: 2, commands: {} });
+  const initial = await check(() => jobs.list(scope), (work) => work.length === 2);
+  const xrun = initial.find((job) => job.nodeId === "xrun")!;
+  const oa = initial.find((job) => job.nodeId === "oa")!;
+  await jobs.submit(scope, xrun.id, { exitCode: 143, gate: "fail", summary: "Legacy wrapper exit", evidence: ["acceptance.json"] });
+  await jobs.submit(scope, oa.id, { exitCode: 0, gate: "pass", summary: "Structure verified", evidence: [] });
+  engine.queuePump(scope, paseo, run.id);
+  await check(() => engine.getRun(scope, run.id), (state) => state?.status === "failed");
+  assert.equal(notifications.length, 1);
+  const correction: Receipt = { exitCode: null, processName: "xrun", gate: "pass",
+    summary: "Acceptance passed; the tool exit was not observed.", evidence: ["acceptance.json"] };
+  await assert.rejects(engine.reviewExternal(scope, xrun.id, correction), /原退出码/);
+  correction.supervisor = { exitCode: 143, signal: "SIGTERM" };
+  const corrected = await engine.reviewExternal(scope, xrun.id, correction);
+  assert.equal(corrected.status, "review");
+  assert.equal(corrected.nodes.find(({ id }) => id === "xrun")?.status, "review");
+  assert.equal(corrected.nodes.find(({ id }) => id === "joint")?.status, "pending");
+  assert.equal(corrected.nodes.find(({ id }) => id === "oa")?.status, "passed");
+  assert.equal((await jobs.get(scope, xrun.id))?.receipt?.exitCode, 143);
+  assert.equal(corrected.receiptReviews?.[xrun.id].receipt.supervisor?.exitCode, 143);
+  assert.equal(corrected.receiptReviews?.[xrun.id].receipt.exitCode, null);
+  assert.deepEqual((await engine.reviewExternal(scope, xrun.id, correction)).receiptReviews, corrected.receiptReviews);
+  const restarted = new Workflows(jobs, () => {});
+  t.after(() => restarted.stop());
+  await restarted.recover(scope, paseo, run.id);
+  const final = await restarted.reviewExternal(scope, xrun.id, { ...correction, exitCode: 0 });
+  assert.equal(final.status, "completed");
+  assert.equal(notifications.length, 1);
+  assert.equal((await jobs.list(scope)).length, 2);
+});
+
+test("joint callback waits for bundled work and counts a missing tool exit as review", async (t) => {
+  const { scope, engine, jobs, paseo, notifications } = await setup(t);
+  const template = await engine.writeTemplate(scope, graph([
+    node("start", "start"), node("a", "external"), node("b", "external"), node("joint", "join", { notify: true }), node("end", "end"),
+  ], [link("start", "a"), link("start", "b"), link("a", "joint"), link("b", "joint"), link("joint", "end")]));
+  const run = await engine.start(scope, paseo, { runId: randomUUID(), templateId: template.id, revision: 1, parentId: "parent" },
+    { maxConcurrent: 2, commands: {} });
+  const initial = await check(() => jobs.list(scope), (work) => work.length === 2);
+  await jobs.submit(scope, initial[0].id, { exitCode: null, supervisor: { exitCode: 143 }, gate: "pass", summary: "Gates passed", evidence: [] });
+  engine.queuePump(scope, paseo, run.id);
+  await check(() => engine.getRun(scope, run.id), (value) => value?.status === "review");
+  assert.equal(notifications.length, 0);
+  await jobs.submit(scope, initial[1].id, { exitCode: 0, gate: "pass", summary: "Verified", evidence: [] });
+  engine.queuePump(scope, paseo, run.id);
+  await check(() => engine.getRun(scope, run.id), (value) => value?.notifications.joint === "sent");
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0], /review pass=1 fail=0 review=1/);
 });

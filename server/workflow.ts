@@ -3,10 +3,11 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import {
-  nodeIdentity, nodeMetadataKey, runSchema, templateSchema,
-  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode, type Template,
+  nodeIdentity, nodeMetadataKey, receiptSchema, runSchema, templateSchema,
+  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode, type Template, type Receipt,
 } from "../shared/contracts.ts";
 import { authorize, verifyCandidate } from "./acceptance.ts";
+import { effectiveReceipt, projectJob } from "../shared/receipt-outcome.ts";
 import type { Jobs } from "./jobs.ts";
 import { evidencePath, freeze } from "./context.ts";
 import { executionGraph, feedbackFor, flowLines, isAgent, nodePrompt, orderGraph, takesEdge, validateGraph, validateRunnableGraph } from "./graph.ts";
@@ -198,6 +199,76 @@ export class Workflows {
     return run;
   }
 
+  async reviewExternal(scope: WorkspaceScope, jobId: string, input: Receipt) {
+    const raw = await this.jobs.get(scope, jobId);
+    if (!raw || raw.type !== "external" || raw.authorization || input.authorization || !raw.receipt
+      || !["failed", "review"].includes(raw.status)) throw new Error("只有失败或待核对的普通外部作业支持复核。");
+    const original = raw.receipt;
+    return this.serialize(documentPath(scope, "runs", raw.runId), async () => {
+      const run = await this.getRun(scope, raw.runId);
+      const state = run?.nodes.find(({ id }) => id === raw.nodeId);
+      if (!run || run.acceptance || state?.attempts.at(-1)?.jobId !== jobId) {
+        throw new Error("只能复核普通流程当前尝试的原始回执。");
+      }
+      if (original.supervisor) {
+        if (original.supervisor.exitCode !== input.supervisor?.exitCode || original.supervisor.signal !== input.supervisor.signal) {
+          throw new Error("复核须保留原外层执行器退出记录。");
+        }
+      } else if ((original.exitCode !== null && original.exitCode !== input.exitCode)
+        || (original.signal && original.signal !== input.signal)) {
+        if (!input.supervisor || (original.exitCode !== null && input.supervisor.exitCode !== original.exitCode)
+          || (original.signal && input.supervisor.signal !== original.signal)) {
+          throw new Error("重新归属退出结果时，须把原退出码或信号保留在外层执行器记录。");
+        }
+      }
+      if (!input.evidence.length) throw new Error("复核须提供可访问的证据。");
+      const { firstFailure, ...reported } = input;
+      const receipt = receiptSchema.parse({
+        ...reported, evidence: [...new Set(await Promise.all(input.evidence.map((path) => evidencePath(scope.cwd, path))))],
+        ...(firstFailure ? { firstFailure: await evidencePath(scope.cwd, firstFailure) } : {}),
+      });
+      if (JSON.stringify(run.receiptReviews?.[jobId]?.receipt) === JSON.stringify(receipt)) return run;
+      if (!["failed", "review", "paused"].includes(run.status)) throw new Error("当前运行状态不支持复核此回执。");
+      const graph = executionGraph(run.template.graph);
+      const edges = flowLines(graph);
+      const downstream = new Set<string>();
+      const queue = [state.id];
+      for (const source of queue) {
+        for (const edge of edges) {
+          if (edge.source !== source || downstream.has(edge.target)) continue;
+          downstream.add(edge.target);
+          queue.push(edge.target);
+        }
+      }
+      const states = new Map(run.nodes.map((node) => [node.id, node]));
+      for (const node of graph.nodes.filter(({ id }) => downstream.has(id))) {
+        const target = states.get(node.id)!;
+        if (target.attempts.length || (["approval", "pause"].includes(node.kind) && ["passed", "failed"].includes(target.status))) {
+          throw new Error("后继节点已有执行或审批记录，请保留原流程历史并独立记录本次复核。");
+        }
+      }
+      run.receiptReviews = { ...run.receiptReviews, [jobId]: { receipt, reviewedAt: new Date().toISOString() } };
+      await this.settle(scope, run, state);
+      for (const node of orderGraph(graph).filter(({ id }) => downstream.has(id))) {
+        const target = states.get(node.id)!;
+        this.reset(target);
+        const incoming = edges.filter((edge) => edge.target === node.id);
+        const sources = incoming.map((edge) => states.get(edge.source)!);
+        if (sources.some((source) => !terminalStatuses.has(source.status))) continue;
+        const eligible = incoming.filter((edge, index) => takesEdge(edge, sources[index]));
+        if (node.kind === "join" && sources.some((source) => source.status !== "skipped")) {
+          this.setJoin(target, sources, eligible.length, incoming.length);
+        } else if (incoming.length && !eligible.length) target.status = "skipped";
+        else if (node.kind === "approval" || node.kind === "pause") target.status = "approval";
+        else if (!["command", "external"].includes(node.kind) && !isAgent(node)) target.status = "passed";
+      }
+      run.status = run.nodes.some(({ status }) => status === "review") ? "review"
+        : this.terminalStatus(run, graph, states) ?? "paused";
+      await this.putRun(scope, run);
+      return run;
+    });
+  }
+
   async recover(scope: WorkspaceScope, paseo: PaseoApi, id: string) {
     const key = documentPath(scope, "runs", id);
     if (this.ownedRuns.has(key)) return;
@@ -321,17 +392,21 @@ export class Workflows {
     delete node.issue;
   }
 
-  private async settle(scope: WorkspaceScope, state: RunNode) {
+  private async settle(scope: WorkspaceScope, run: Run, state: RunNode) {
     const attempt = state.attempts.at(-1);
     if (!attempt) return;
     if (attempt.jobId) {
-      const job = await this.jobs.get(scope, attempt.jobId);
+      const raw = await this.jobs.get(scope, attempt.jobId);
+      const job = raw && projectJob(raw, run);
+      const receipt = effectiveReceipt(job ?? undefined);
       if (job && ["running", "starting", "waiting"].includes(job.status)) return;
       state.status = job?.status === "completed" ? "passed" : job?.status === "canceled" ? "canceled"
         : job?.status === "review" || !job ? "review" : "failed";
-      state.output = job?.receipt?.summary;
-      state.issue = state.status === "review" ? (job?.receipt?.summary ?? "原作业进程或收据待核对。") : undefined;
-      state.evidence = job?.receipt ? [...new Set([...job.receipt.evidence, ...(job.receipt.firstFailure ? [job.receipt.firstFailure] : [])])] : [];
+      state.output = receipt?.summary;
+      state.issue = state.status === "review" ? (receipt?.gate === "pass" && receipt.exitCode === null
+        ? `验收门禁通过，${receipt.processName ?? "工具"}退出码待核对。`
+        : receipt?.summary ?? "原作业进程或收据待核对。") : undefined;
+      state.evidence = receipt ? [...new Set([...receipt.evidence, ...(receipt.firstFailure ? [receipt.firstFailure] : [])])] : [];
       return;
     }
     if (!attempt.result) return;
@@ -362,9 +437,11 @@ export class Workflows {
     await saveDocument(report, { ...existing, [state.id]: summary });
     await this.putRun(scope, run);
     const passed = sources.filter((source) => source.status === "passed").length;
+    const failed = sources.filter((source) => source.status === "failed" || source.status === "canceled").length;
+    const review = sources.filter((source) => source.status === "review").length;
     try {
       await paseo.agents.ref(run.parentId).send(
-        `模板 ${run.template.id}@${run.template.revision}\n流程 ${run.id} / ${state.id} ${state.status} pass=${passed} fail=${sources.length - passed}\n${report}`,
+        `模板 ${run.template.id}@${run.template.revision}\n流程 ${run.id} / ${state.id} ${state.status} pass=${passed} fail=${failed}${review ? ` review=${review}` : ""}\n${report}`,
         { messageId: `workflow-desk:${run.id}:${state.id}`, sourceAgentId: run.parentId, activeTurnBehavior: "queue" },
       );
       run.notifications[state.id] = "sent";
@@ -456,19 +533,51 @@ export class Workflows {
     await this.putRun(scope, run);
   }
 
+  private setJoin(state: RunNode, sources: RunNode[], passed: number, expected: number) {
+    state.status = passed === expected ? "passed" : "failed";
+    state.output = `${passed}/${expected} 个必需节点通过`;
+    state.evidence = [...new Set(sources.flatMap((source) => source.evidence))];
+  }
+
+  private terminalStatus(run: Run, graph: Graph, states: Map<string, RunNode>): "completed" | "failed" | null {
+    if (!run.nodes.every(({ status }) => terminalStatuses.has(status))) return null;
+    const edges = flowLines(graph);
+    const failed = run.nodes.some((state) => state.status === "failed" && !edges.some((edge) =>
+      edge.source === state.id && (edge.condition?.type === "fail" || graph.nodes.find((node) => node.id === edge.target)?.kind === "join")
+      && ["passed", "failed"].includes(states.get(edge.target)!.status)));
+    return !failed && graph.nodes.some((node) => node.kind === "end" && states.get(node.id)?.status === "passed") ? "completed" : "failed";
+  }
+
+  private async notifyReviewJoins(scope: WorkspaceScope, paseo: PaseoApi, run: Run, graph: Graph, states: Map<string, RunNode>) {
+    const edges = flowLines(graph);
+    for (const node of graph.nodes.filter((node) => node.kind === "join" && node.data.notify)) {
+      const target = states.get(node.id)!;
+      if (target.status !== "pending" || run.notifications[node.id]) continue;
+      const sources = edges.filter((edge) => edge.target === node.id).map((edge) => states.get(edge.source)!);
+      const review = sources.filter((source) => source.status === "review");
+      if (!review.length || sources.some((source) => source.status !== "review" && !terminalStatuses.has(source.status))) continue;
+      const jobs = await Promise.all(review.map((source) => {
+        const jobId = source.attempts.at(-1)?.jobId;
+        return jobId ? this.jobs.get(scope, jobId) : undefined;
+      }));
+      if (jobs.some((job) => !job?.receipt)) continue;
+      await this.notifyGate(scope, paseo, run, { ...target, status: "review" }, sources);
+    }
+  }
+
   private async pump(scope: WorkspaceScope, paseo: PaseoApi, run: Run) {
     if (!["running", "paused", "review", "canceling"].includes(run.status)) return;
     const graph = executionGraph(run.template.graph);
     const edges = flowLines(graph);
     const states = new Map(run.nodes.map((node) => [node.id, node]));
     for (const active of run.nodes.filter((node) => waitingStatuses.has(node.status))) {
-      await this.settle(scope, active);
+      await this.settle(scope, run, active);
       if (run.status === "canceling" && waitingStatuses.has(active.status)) {
         const attempt = active.attempts.at(-1);
         if (attempt?.jobId) {
           const job = await this.jobs.get(scope, attempt.jobId);
           if (job?.type === "command") await this.jobs.cancel(scope, job.id).catch((error) => { active.issue = errorMessage(error); });
-          await this.settle(scope, active);
+          await this.settle(scope, run, active);
         } else if (attempt?.agentId) {
           const handle = paseo.agents.ref(attempt.agentId);
           try {
@@ -489,6 +598,7 @@ export class Workflows {
       return;
     }
     if (run.nodes.some((node) => node.status === "review")) run.status = "review";
+    if (run.status === "review" && !run.acceptance && !this.stopping) await this.notifyReviewJoins(scope, paseo, run, graph, states);
     if (this.stopping || run.status !== "running") {
       await this.putRun(scope, run);
       return;
@@ -508,9 +618,7 @@ export class Workflows {
       if (sources.some((source) => !terminalStatuses.has(source.status))) continue;
       const eligible = incoming.filter((edge, index) => takesEdge(edge, sources[index]));
       if (node.kind === "join" && sources.some((source) => source.status !== "skipped")) {
-        state.status = eligible.length === incoming.length ? "passed" : "failed";
-        state.output = `${eligible.length}/${incoming.length} 个必需节点通过`;
-        state.evidence = [...new Set(sources.flatMap((source) => source.evidence))];
+        this.setJoin(state, sources, eligible.length, incoming.length);
         if (node.data.notify && !run.acceptance) await this.notifyGate(scope, paseo, run, state, sources);
       } else if (incoming.length && !eligible.length) state.status = "skipped";
       else if (node.kind === "approval" || node.kind === "pause") state.status = "approval";
@@ -521,12 +629,9 @@ export class Workflows {
         if (run.status !== "running") break;
       }
     }
-    if (run.status === "running" && run.nodes.every((node) => terminalStatuses.has(node.status))) {
-      const failed = run.nodes.some((state) => state.status === "failed" && !edges.some((edge) =>
-        edge.source === state.id && (edge.condition?.type === "fail" || graph.nodes.find((node) => node.id === edge.target)?.kind === "join")
-        && ["passed", "failed"].includes(states.get(edge.target)!.status)));
-      const reachedEnd = graph.nodes.some((node) => node.kind === "end" && states.get(node.id)?.status === "passed");
-      run.status = reachedEnd && !failed ? "completed" : "failed";
+    const terminal = run.status === "running" && this.terminalStatus(run, graph, states);
+    if (terminal) {
+      run.status = terminal;
       this.ownedRuns.delete(documentPath(scope, "runs", run.id));
     }
     await this.putRun(scope, run);

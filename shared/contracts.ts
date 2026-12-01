@@ -114,6 +114,26 @@ export const acceptanceSchema = z.object({
   key: roundKeySchema, artifact: z.string(), runner: z.string(), runnerSha256: digest, reports: z.string(),
   policy: policyRevisionSchema, definition: acceptanceDefinitionSchema,
 });
+export const receiptSchema = z.object({
+  exitCode: z.number().int().min(0).max(65535).nullable(),
+  signal: z.string().max(80).optional(),
+  processName: z.string().trim().min(1).max(160).optional(),
+  supervisor: z.object({
+    exitCode: z.number().int().min(0).max(65535).nullable(),
+    signal: z.string().max(80).optional(),
+  }).optional(),
+  gate: z.enum(["pass", "fail", "unknown"]),
+  summary: z.string().max(4000),
+  evidence: z.array(z.string().min(1).max(512)).max(32).default([]),
+  firstFailure: z.string().max(512).optional(),
+  resultSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  executionHost: z.string().max(256).optional(),
+  pid: z.number().int().positive().optional(),
+  startedAt: z.iso.datetime().optional(),
+  authorization: authorizationSchema.optional(),
+  evidenceHashes: z.array(z.object({ path: z.string(), sha256: digest })).optional(),
+});
+export const receiptReviewSchema = z.object({ receipt: receiptSchema, reviewedAt: z.iso.datetime() });
 export const runSchema = z.object({
   id: uuid,
   parentId: id.nullable(),
@@ -128,6 +148,7 @@ export const runSchema = z.object({
   commandProfiles: z.record(z.string(), commandProfileSchema).default({}),
   parallelism: z.number().int().min(1).max(16).default(2),
   notifications: z.record(z.string(), z.enum(["sending", "sent", "review"])).default({}),
+  receiptReviews: z.record(uuid, receiptReviewSchema).optional(),
   status: z.enum(["running", "paused", "completed", "failed", "review", "canceling", "canceled", "historical"]),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -135,20 +156,6 @@ export const runSchema = z.object({
 });
 
 
-export const receiptSchema = z.object({
-  exitCode: z.number().int().min(0).max(65535).nullable(),
-  signal: z.string().max(80).optional(),
-  gate: z.enum(["pass", "fail", "unknown"]),
-  summary: z.string().max(4000),
-  evidence: z.array(z.string().min(1).max(512)).max(32).default([]),
-  firstFailure: z.string().max(512).optional(),
-  resultSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
-  executionHost: z.string().max(256).optional(),
-  pid: z.number().int().positive().optional(),
-  startedAt: z.iso.datetime().optional(),
-  authorization: authorizationSchema.optional(),
-  evidenceHashes: z.array(z.object({ path: z.string(), sha256: digest })).optional(),
-});
 export const externalProgressSchema = receiptSchema.pick({ pid: true, executionHost: true, startedAt: true }).required();
 export const jobSchema = z.object({
   id: uuid, runId: uuid, nodeId: id, attempt: z.number().int().positive(),
@@ -157,7 +164,7 @@ export const jobSchema = z.object({
   startedAt: z.string(), finishedAt: z.string().optional(),
   pid: z.number().int().positive().optional(), executionHost: z.string().optional(),
   authorization: authorizationSchema.optional(),
-  receipt: receiptSchema.optional(), digest: z.string().optional(), directory: z.string(), receiptFile: z.string().optional(), progressFile: z.string().optional(),
+  receipt: receiptSchema.optional(), receiptReview: receiptReviewSchema.optional(), digest: z.string().optional(), directory: z.string(), receiptFile: z.string().optional(), progressFile: z.string().optional(),
 });
 export const nodeIdentity = z.object({ workspaceId: id, runId: uuid, nodeId: id, attempt: z.number().int().positive() });
 export const nodeMetadataKey = "workflow-desk.node";
@@ -202,6 +209,11 @@ export const readEvidence = defineRpc({
 });
 export const cancelJob = defineRpc({ name: "job.cancel", input: scope.extend({ jobId: uuid }), output: jobSchema });
 export const submitReceipt = defineRpc({ name: "job.receipt", input: scope.extend({ jobId: uuid, receipt: receiptSchema }), output: jobSchema });
+export const reviewReceipt = defineRpc({
+  name: "job.review-receipt",
+  input: scope.extend({ jobId: uuid, receipt: receiptSchema }),
+  output: runSchema,
+});
 export const importLegacy = defineRpc({
   name: "workspace.import-legacy", input: scope,
   output: z.object({ templates: z.number(), runs: z.number(), knowledge: z.number() }),

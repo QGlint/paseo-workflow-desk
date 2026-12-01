@@ -5,6 +5,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { externalProgressSchema, jobSchema, receiptSchema, type ExecutionSettings, type Job, type Receipt } from "../shared/contracts.ts";
+import { receiptOutcome } from "../shared/receipt-outcome.ts";
 import { evidencePath, sha256 } from "./context.ts";
 import { documentPath, isMissing, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
 
@@ -147,7 +148,7 @@ export class Jobs {
       const job = await this.get(scope, id);
       if (!job || job.type !== "external" || job.authorization || input.authorization) throw new Error("此作业不能接收手动回执。");
       const outcome = input.resultSha256
-        ? [input.exitCode, input.signal ?? null, input.gate, input.resultSha256.toLowerCase()]
+        ? [input.exitCode, input.signal ?? null, input.gate, input.resultSha256.toLowerCase(), ...(input.supervisor ? [input.supervisor] : [])]
         : input;
       const digest = createHash("sha256").update(JSON.stringify(outcome)).digest("hex");
       if (job.digest === digest) return job;
@@ -162,8 +163,7 @@ export class Jobs {
       } catch (error) {
         receipt = { ...input, gate: "unknown", summary: String(error).slice(0, 4000) };
       }
-      const status = receipt.gate === "unknown" ? "review"
-        : receipt.gate === "pass" && receipt.exitCode === 0 && !receipt.signal ? "completed" : "failed";
+      const status = receiptOutcome(receipt);
       const result: Job = { ...job, receipt, digest, status, pid: receipt.pid ?? job.pid, executionHost: receipt.executionHost ?? job.executionHost,
         startedAt: receipt.startedAt ?? job.startedAt, finishedAt: new Date().toISOString() };
       await this.put(scope, result);
