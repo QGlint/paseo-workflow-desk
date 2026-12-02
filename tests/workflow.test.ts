@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile, readFile, rename } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile, rename, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -75,14 +75,13 @@ test("parallel command and external job join, approval, mirrored receipt, and re
   const config = { maxConcurrent: 2, commands: { check: { executable: process.execPath, args: [
     "-e", 'setTimeout(() => require("node:fs").writeFileSync("evidence.txt", "checked"), 320)',
   ], allowNodeArgs: false } } };
-  await jobs.watchReceipts(scope, (job) => engine.queuePump(scope, paseo, job.runId));
   await Promise.all([engine.start(scope, paseo, args, config), engine.start(scope, paseo, args, config)]);
   const active = await check(() => jobs.list(scope), (work) => work.length === 2 && work.some((job) => Boolean(job.pid)));
   const command = active.find((job) => job.type === "command")!;
   assert.ok(command.pid);
   const remote = active.find((job) => job.type === "external")!;
   assert.equal(remote.status, "waiting");
-  const handoff = JSON.parse(await readFile(join(remote.directory, "handoff.json"), "utf8"));
+  const handoff = JSON.parse(await check(() => readFile(join(remote.directory, "handoff.json"), "utf8").catch(() => ""), Boolean));
   assert.equal(handoff.receiptFile, remote.receiptFile);
   await saveDocument(handoff.progressFile, { pid: process.pid, executionHost: "test-supervisor", startedAt: new Date().toISOString() });
   const running = await check(() => jobs.get(scope, remote.id), (item) => item?.status === "running");
@@ -106,6 +105,44 @@ test("parallel command and external job join, approval, mirrored receipt, and re
   await check(() => restarted.getRun(scope, args.runId), (run) => run?.status === "completed");
   assert.equal(notifications.length, 1);
   assert.equal((await jobs.list(scope)).length, 2);
+});
+
+test("receipt watchers follow outstanding jobs and replay files written while offline", async (t) => {
+  const { scope, jobs } = await setup(t);
+  const watchCount = () => process.getActiveResourcesInfo().filter((type) => type === "FSEventWrap").length;
+  const baseline = watchCount();
+  const idle = { ...scope, directory: join(scope.directory, "idle") };
+  await jobs.watchReceipts(idle, () => {});
+  await assert.rejects(stat(join(idle.directory, "receipts")), { code: "ENOENT" });
+  assert.equal(watchCount(), baseline);
+
+  const first = randomUUID();
+  const second = randomUUID();
+  const begin = (id: string) => jobs.begin(scope, {
+    id, runId: randomUUID(), nodeId: "external", attempt: 1, type: "external", tool: "external",
+  }, null, () => {});
+  await begin(first);
+  await jobs.watchReceipts(scope, () => {}, first);
+  await begin(second);
+  await Promise.all([jobs.watchReceipts(scope, () => {}, second), jobs.watchReceipts(scope, () => {})]);
+  assert.equal(watchCount(), baseline + 1);
+  await jobs.stop();
+  await check(async () => watchCount(), (count) => count === baseline);
+
+  const receipt = receiptSchema.parse({ exitCode: 0, gate: "pass", summary: "verified" });
+  const path = (await jobs.get(scope, first))!.receiptFile!;
+  await saveDocument(path, receipt);
+  const restarted = new Jobs(() => {});
+  t.after(() => restarted.stop());
+  const reported: string[] = [];
+  await restarted.watchReceipts(scope, ({ id }) => { reported.push(id); });
+  assert.deepEqual(reported, [first]);
+  assert.equal((await restarted.get(scope, first))?.status, "completed");
+  assert.equal(watchCount(), baseline + 1);
+  await restarted.submit(scope, second, receipt);
+  await check(async () => watchCount(), (count) => count === baseline);
+  await restarted.watchReceipts(scope, () => {});
+  assert.equal(watchCount(), baseline);
 });
 
 test("external exit zero with failed gate takes failure branch without notification", async (t) => {

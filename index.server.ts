@@ -23,12 +23,13 @@ import { isCodex, Workflows } from "./server/workflow.ts";
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
   const knowledge = new WorkspaceKnowledge();
-  const subscriptions = new Map<string, Set<() => void>>();
-  const projectByWorkspace = new Map<string, string>();
+  const subscriptions = new Map<string, Set<{ project: string | undefined; update: () => void }>>();
+  const projectObservers = new Map<string, { count: number; workspaces: Set<string> }>();
   const notify = (workspaceId: string) => {
-    const root = projectByWorkspace.get(workspaceId);
     for (const [id, listeners] of subscriptions) {
-      if (id === workspaceId || (root && projectByWorkspace.get(id) === root)) for (const change of listeners) change();
+      for (const { project, update } of listeners) {
+        if (id === workspaceId || (project && projectObservers.get(project)?.workspaces.has(workspaceId))) update();
+      }
     }
   };
   const jobs = new Jobs((scope) => notify(scope.id));
@@ -37,10 +38,7 @@ export default function contribute(server: PluginServerContext) {
   const callbackGuard = new CallbackGuard();
 
   async function observe(scope: WorkspaceScope, paseo: PaseoApi) {
-    await jobs.watchReceipts(scope, (job) => {
-      void workflows.recover(scope, paseo, job.runId).then(() => workflows.queuePump(scope, paseo, job.runId))
-        .catch((error) => console.error("workflow-desk: could not reconcile receipt", error));
-    });
+    await workflows.watchReceipts(scope, paseo);
     const runs = await workflows.listRuns(scope);
     await Promise.all(runs.map((run) => workflows.recover(scope, paseo, run.id)));
   }
@@ -129,7 +127,7 @@ export default function contribute(server: PluginServerContext) {
       }
       const round = await reserveRound(scope, profile, template, options);
       const target = roundScope(round);
-      projectByWorkspace.set(target.id, profile.root);
+      projectObservers.get(profile.root)?.workspaces.add(target.id);
       const existing = await workflows.getRun(target, round.id);
       if (existing) {
         if (existing.callbackOnly !== (profile.callbackOnly ? profile.fingerprint : undefined)) {
@@ -333,11 +331,11 @@ ${project.profile.instructions}`,
       workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), paseo.agents.list(), readProject(scope.cwd),
     ]);
     if (profile?.reports) batches.observe(scope, paseo);
-    if (profile?.acceptance) projectByWorkspace.set(scope.id, profile.root);
+    if (profile?.acceptance) projectObservers.get(profile.root)?.workspaces.add(scope.id);
     const related = (await relatedRounds(scope, profile)).filter((round) => round.workspaceId !== workspaceId);
     await Promise.all(related.map(async (round) => {
       const original = roundScope(round);
-      if (profile) projectByWorkspace.set(original.id, profile.root);
+      if (profile) projectObservers.get(profile.root)?.workspaces.add(original.id);
       const run = await workflows.getRun(original, round.id);
       if (!run) return;
       await workflows.recover(original, paseo, round.id);
@@ -360,15 +358,42 @@ ${project.profile.instructions}`,
     };
   });
   server.handle(workspaceUpdates, async ({ workspaceId }, { paseo, push, signal }) => {
-    await observe(await workspaceScope(paseo, workspaceId), paseo);
+    const scope = await workspaceScope(paseo, workspaceId);
+    const { profile } = await readProject(scope.cwd);
+    await observe(scope, paseo);
+    if (signal.aborted) return;
     const listeners = subscriptions.get(workspaceId) ?? new Set();
-    const update = () => { void push({ changed: true }).catch(() => {}); };
-    listeners.add(update);
+    let pushing = false;
+    let dirty = false;
+    const update = () => {
+      dirty = true;
+      if (pushing || signal.aborted) return;
+      pushing = true;
+      void (async () => {
+        try {
+          do {
+            dirty = false;
+            await push({ changed: true });
+          } while (dirty && !signal.aborted);
+        } catch { /* Subscriber disconnected. */ }
+        finally { pushing = false; }
+      })();
+    };
+    const project = profile?.acceptance ? profile.root : undefined;
+    const observer = project ? projectObservers.get(project) ?? { count: 0, workspaces: new Set<string>() } : undefined;
+    if (project && observer) {
+      observer.count++;
+      observer.workspaces.add(workspaceId);
+      projectObservers.set(project, observer);
+    }
+    const listener = { project, update };
+    listeners.add(listener);
     subscriptions.set(workspaceId, listeners);
     update();
     if (!signal.aborted) await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
-    listeners.delete(update);
+    listeners.delete(listener);
     if (!listeners.size) subscriptions.delete(workspaceId);
+    if (project && observer && --observer.count === 0) projectObservers.delete(project);
   });
   server.handle(saveTemplate, async ({ workspaceId, graph, templateId, revision }, { paseo }) =>
     workflows.writeTemplate(await workspaceScope(paseo, workspaceId), graph, templateId, revision));

@@ -58,6 +58,7 @@ export class Workflows {
 
   stop(): void {
     this.stopping = true;
+    this.ownedRuns.clear();
   }
 
   private async serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
@@ -99,8 +100,18 @@ export class Workflows {
 
   private async putRun(scope: WorkspaceScope, run: Run) {
     run.updatedAt = new Date().toISOString();
-    await saveDocument(documentPath(scope, "runs", run.id), run);
+    const path = documentPath(scope, "runs", run.id);
+    await saveDocument(path, run);
+    if (["completed", "failed", "canceled", "historical"].includes(run.status)) this.ownedRuns.delete(path);
     this.changed(scope.id);
+  }
+
+  watchReceipts(scope: WorkspaceScope, paseo: PaseoApi, jobId?: string) {
+    return this.jobs.watchReceipts(scope, (job) => {
+      if (this.stopping) return;
+      void this.recover(scope, paseo, job.runId).then(() => this.queuePump(scope, paseo, job.runId))
+        .catch((error) => console.error("workflow-desk: could not reconcile receipt", error));
+    }, jobId);
   }
 
   async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string | null; inputs?: string[]; callbackOnly?: Run["callbackOnly"] }, settings: ExecutionSettings, projectTemplate?: Template,
@@ -275,9 +286,9 @@ export class Workflows {
 
   async recover(scope: WorkspaceScope, paseo: PaseoApi, id: string) {
     const key = documentPath(scope, "runs", id);
-    if (this.ownedRuns.has(key)) return;
+    if (this.stopping || this.ownedRuns.has(key)) return;
     await this.serialize(key, async () => {
-      if (this.ownedRuns.has(key)) return;
+      if (this.stopping || this.ownedRuns.has(key)) return;
       const run = await this.getRun(scope, id);
       if (!run) return;
       if (!["running", "paused", "review", "canceling"].includes(run.status)) {
@@ -310,6 +321,7 @@ export class Workflows {
           if (run.status !== "canceling") run.status = "review";
         }
       }
+      if (this.stopping) return;
       this.ownedRuns.add(key);
       await this.putRun(scope, run);
     });
@@ -528,6 +540,7 @@ export class Workflows {
           args: (node.data.args ?? []).filter(Boolean), evidence: (node.data.evidence ?? []).filter(Boolean), timeoutSeconds: node.data.timeoutSeconds },
         () => this.queuePump(scope, paseo, run.id));
         if (node.kind === "external") {
+          await this.watchReceipts(scope, paseo, attempt.jobId!);
           const job = await this.jobs.get(scope, attempt.jobId!);
           if (job?.receiptFile) await saveDocument(join(job.directory, "handoff.json"), {
             version: 1, cwd: scope.cwd, runId: run.id, jobId: job.id, nodeId: node.id, receiptFile: job.receiptFile,
@@ -644,10 +657,7 @@ export class Workflows {
       }
     }
     const terminal = run.status === "running" && this.terminalStatus(run, graph, states);
-    if (terminal) {
-      run.status = terminal;
-      this.ownedRuns.delete(documentPath(scope, "runs", run.id));
-    }
+    if (terminal) run.status = terminal;
     await this.putRun(scope, run);
     if ((run.acceptance || run.callbackOnly) && (run.status === "completed" || run.status === "failed")) await this.notifyRound(scope, paseo, run);
   }

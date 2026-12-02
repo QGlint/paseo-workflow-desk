@@ -212,7 +212,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const [roundKey, setRoundKey] = useState("");
   const [artifactInput, setArtifactInput] = useState("");
   const start = useRpc(startRun);
-  const snapshot = useQuery({ queryKey: ["workflow-desk", host.id, workspaceId], queryFn: () => getState({ workspaceId }) });
+  const snapshot = useQuery({ queryKey: ["workflow-desk", host.id, workspaceId], queryFn: () => getState({ workspaceId }), gcTime: 0 });
   const refresh = () => { void snapshot.refetch(); };
   useSubscription(workspaceUpdates, { workspaceId }, refresh);
 

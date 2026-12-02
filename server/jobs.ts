@@ -11,11 +11,13 @@ import { documentPath, isMissing, listDocuments, readDocument, saveDocument, typ
 
 const liveStatuses = new Set(["starting", "running", "waiting"]);
 type RunningProcess = { child: ChildProcess; done: Promise<void>; stop(status: "canceled" | "timed_out"): void };
+type ReceiptInbox = { watcher: FSWatcher; pending: Set<string> };
 
 export class Jobs {
   private readonly processes = new Map<string, RunningProcess>();
   private readonly operations = new Map<string, Promise<unknown>>();
-  private readonly inboxes = new Map<string, FSWatcher>();
+  private readonly inboxes = new Map<string, ReceiptInbox>();
+  private stopped = false;
 
   private readonly onChange: (scope: WorkspaceScope) => void;
 
@@ -144,7 +146,7 @@ export class Jobs {
   }
 
   async submit(scope: WorkspaceScope, id: string, input: Receipt) {
-    return this.serialize(id, async () => {
+    const result = await this.serialize(id, async () => {
       const job = await this.get(scope, id);
       if (!job || job.type !== "external" || job.authorization || input.authorization) throw new Error("此作业不能接收手动回执。");
       const outcome = input.resultSha256
@@ -169,6 +171,17 @@ export class Jobs {
       await this.put(scope, result);
       return result;
     });
+    const directory = join(scope.directory, "receipts");
+    await this.serialize(directory, async () => {
+      const inbox = this.inboxes.get(directory);
+      if (!inbox) return;
+      inbox.pending.delete(id);
+      if (!inbox.pending.size) {
+        this.inboxes.delete(directory);
+        inbox.watcher.close();
+      }
+    });
+    return result;
   }
 
   async cancel(scope: WorkspaceScope, id: string) {
@@ -215,15 +228,9 @@ export class Jobs {
     } finally { await stream.close(); }
   }
 
-  async watchReceipts(scope: WorkspaceScope, submitted: (job: Job) => void) {
+  async watchReceipts(scope: WorkspaceScope, submitted: (job: Job) => void, newJobId?: string) {
     const directory = join(scope.directory, "receipts");
-    if (this.inboxes.has(directory)) return;
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (this.inboxes.has(directory)) return;
-    const processReceipt = async (name: string) => {
-      const match = /^([a-f0-9-]{36})(\.progress)?\.json$/i.exec(name);
-      if (!match) return;
-      const [, id, progress] = match;
+    const processReceipt = async (name: string, id: string, progress: boolean) => {
       const path = join(directory, name);
       try {
         const input = JSON.parse(await readFile(path, "utf8"));
@@ -244,18 +251,50 @@ export class Jobs {
         if (!isMissing(error)) console.error("workflow-desk: external receipt left for review", name, error);
       }
     };
-    const watcher = watch(directory, (_event, name) => { if (name) void processReceipt(name); });
-    watcher.on("error", (error) => {
-      this.inboxes.delete(directory);
-      watcher.close();
-      console.error("workflow-desk: receipt inbox could not be watched", error);
+    const scan = await this.serialize(directory, async () => {
+      if (this.stopped) return;
+      const existing = this.inboxes.get(directory);
+      if (existing) {
+        if (!newJobId) return;
+        const job = await this.get(scope, newJobId);
+        if (job?.type === "external" && liveStatuses.has(job.status)) existing.pending.add(newJobId);
+        return;
+      }
+      const pending = new Set((await this.list(scope))
+        .filter((job) => job.type === "external" && liveStatuses.has(job.status)).map((job) => job.id));
+      if (!pending.size || this.stopped) return;
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      if (this.stopped) return;
+      const processing = new Map<string, boolean>();
+      const receive = async (name: string) => {
+        const match = /^([a-f0-9-]{36})(\.progress)?\.json$/i.exec(name);
+        if (this.inboxes.get(directory)?.watcher !== watcher || !match || !pending.has(match[1])) return;
+        if (processing.has(name)) {
+          processing.set(name, true);
+          return;
+        }
+        try {
+          do {
+            processing.set(name, false);
+            await processReceipt(name, match[1], Boolean(match[2]));
+          } while (processing.get(name) && pending.has(match[1]) && !this.stopped);
+        } finally { processing.delete(name); }
+      };
+      const watcher = watch(directory, (_event, name) => { if (name) void receive(name); });
+      watcher.on("error", (error) => {
+        if (this.inboxes.get(directory)?.watcher === watcher) this.inboxes.delete(directory);
+        watcher.close();
+        console.error("workflow-desk: receipt inbox could not be watched", error);
+      });
+      this.inboxes.set(directory, { watcher, pending });
+      return receive;
     });
-    this.inboxes.set(directory, watcher);
-    await Promise.all((await readdir(directory)).map(processReceipt));
+    if (scan) await Promise.all((await readdir(directory)).map(scan));
   }
 
   async stop() {
-    for (const watcher of this.inboxes.values()) watcher.close();
+    this.stopped = true;
+    for (const { watcher } of this.inboxes.values()) watcher.close();
     this.inboxes.clear();
     for (const process of this.processes.values()) process.stop("canceled");
     await Promise.all([...this.processes.values()].map(({ done }) => done));

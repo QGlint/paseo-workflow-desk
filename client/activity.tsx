@@ -149,6 +149,14 @@ export function ActivityBoard({ theme, hostId, workspaceId, preferredAgent, navi
   const report = useCallback((id: string, activity: Activity) => {
     setUpdates((old) => ({ ...old, [id]: activity }));
   }, []);
+  useEffect(() => {
+    const visible = new Set(tree.agents.map(({ id }) => id));
+    setUpdates((old) => {
+      const entries = Object.entries(old);
+      const retained = entries.filter(([id]) => visible.has(id));
+      return retained.length === entries.length ? old : Object.fromEntries(retained);
+    });
+  }, [tree.agents]);
   const graph = { ...tree.graph, nodes: tree.graph.nodes.map((node) => ({
     ...node, data: { label: updates[node.id]?.title ?? (node.id === root?.id ? "主会话" : "子代理") },
   })), lines: [...tree.graph.lines] };
