@@ -13,6 +13,7 @@ import { Jobs } from "../server/jobs.ts";
 import { WorkspaceKnowledge } from "../server/knowledge.ts";
 import { reserveRound } from "../server/acceptance.ts";
 import { ProjectBatches } from "../server/project-batches.ts";
+import { Deliveries } from "../server/deliveries.ts";
 import { projectProfile } from "../server/projects.ts";
 import { saveDocument, type WorkspaceScope } from "../server/storage.ts";
 import { Workflows } from "../server/workflow.ts";
@@ -338,6 +339,9 @@ test("managed round is unique across checkouts and needs genuine prerequisites a
     reserveRound(linkedScope, profile, template, { ...request, parentId: "another-chat" })]);
   assert.equal(first.id, second.id);
   assert.equal(first.workspaceId, second.workspaceId);
+  const alias = await reserveRound(linkedScope, profile, template, { ...request, roundKey: "same-candidate-alias", parentId: "another-chat" });
+  assert.equal(alias.id, first.id);
+  assert.equal(alias.parentId, first.parentId);
   assert.equal(first.acceptance.policy.agentsCommit, undefined);
   await writeFile(join(checkout, "candidate.tar"), "changed candidate");
   await assert.rejects(reserveRound(linkedScope, profile, template, request), /已绑定/);
@@ -535,4 +539,108 @@ test("callback-only profiles enforce dedicated worker providers and host-managed
   await assert.rejects(validateCallbackTemplate(scope, profile, template), /指定模型/);
   template.graph.nodes[1] = node("work", "agent", { provider: "callback-codex", model: "gpt" });
   await validateCallbackTemplate(scope, profile, template);
+});
+
+test("a CodeBuddy workbench run can deliver one explicit join decision to its worker", async (t) => {
+  const { scope, engine, jobs, created, paseo } = await setup(t);
+  const received: string[] = [];
+  const identity = { workspaceId: scope.id, runId: randomUUID(), nodeId: "worker", attempt: 1 };
+  const turnId = "worker-initial";
+  paseo.agents.ref = (agentId) => ({
+    refresh: async () => ({ agent: { id: agentId, workspaceId: scope.id, provider: "codebuddy-code", model: "minimax-m2.7" } }),
+    send: async () => { received.push(typeof agentId === "string" ? agentId : agentId.id); },
+    timeline: { refetch: async () => ({ entries: [{ turnId, item: { type: "assistant_message",
+      text: JSON.stringify({ verdict: "pass", summary: "ready", evidence: [] }) } }] }) },
+  }) as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  const visibleGraph = graph([
+    node("start", "start"), node("worker", "agent", { content: "Verify" }), node("job", "external"),
+    node("join", "join", { decisionRecipient: "worker" }), node("end", "end"),
+  ], [link("start", "worker"), link("start", "job"), link("worker", "join"), link("job", "join"), link("join", "end")]);
+  const template = await engine.writeTemplate(scope, visibleGraph);
+  await engine.start(scope, paseo, { runId: identity.runId, templateId: template.id, revision: 1, parentId: "parent" },
+    { maxConcurrent: 2, commands: {} });
+  const [job] = await check(() => jobs.list(scope), (work) => work.length === 1);
+  const [worker] = created;
+  assert.ok(worker);
+  await engine.turnStarted(scope, identity, worker.agentId, turnId);
+  await engine.turnEnded(scope, paseo, identity, worker.agentId, turnId, "completed");
+  assert.deepEqual(received, []);
+  await jobs.submit(scope, job.id, receiptSchema.parse({ exitCode: 0, gate: "pass", summary: "passed" }));
+  engine.queuePump(scope, paseo, identity.runId);
+  await check(() => engine.getRun(scope, identity.runId), (run) => run?.status === "completed");
+  assert.deepEqual(received, [worker.agentId]);
+  const [delivery] = await new Deliveries().list(scope);
+  assert.equal(delivery.decision, "gate:join");
+  assert.equal(delivery.expected?.model, "minimax-m2.7");
+});
+
+test("a registered external decision is shared across worktrees and sends only after all members arrive", async (t) => {
+  const { scope, paseo, notifications } = await setup(t);
+  const git = (...args: string[]) => execFileSync("git", ["-C", scope.cwd, ...args], { stdio: "ignore" });
+  git("init", "-q");
+  await writeFile(join(scope.cwd, "config.txt"), "frozen input");
+  git("add", "config.txt");
+  git("-c", "user.name=Test", "-c", "user.email=local@example.invalid", "commit", "-qm", "frozen");
+  const checkout = join(scope.cwd, "linked");
+  git("worktree", "add", "--detach", checkout);
+  const linked = { id: "linked", cwd: checkout, directory: join(scope.cwd, "linked-state") };
+  const batches = new ProjectBatches();
+  t.after(() => batches.stop());
+  const input = { batchId: randomUUID(), label: "Check", designScope: "design", configuration: "target=one", members: ["one", "two"], inputs: ["config.txt"] };
+  const options = { projectRoot: scope.cwd };
+  const original = await batches.create(scope, "parent", "policy", "reports", input, options);
+  const alias = await batches.create(linked, "another", "policy", "reports", { ...input, batchId: randomUUID(), label: "Alias" }, options);
+  assert.equal(alias.batchId, original.batchId);
+  assert.equal(alias.recipient, "parent");
+  assert.equal(alias.ownerScope?.id, scope.id);
+  await assert.rejects(batches.create(linked, "another", "policy", "reports", { ...input, batchId: randomUUID(), members: ["two"] }, options), /不同的成员清单/);
+  const different = await batches.create(linked, "another", "policy", "reports", { ...input, batchId: randomUUID(), configuration: "target=two" }, options);
+  assert.notEqual(different.batchId, original.batchId);
+
+  await saveDocument(original.members[0].receiptFile, { exitCode: 0, gate: "pass", summary: "one" });
+  await batches.scan(scope, paseo);
+  assert.equal(notifications.length, 0);
+  await saveDocument(original.members[1].receiptFile, { exitCode: 0, gate: "pass", summary: "two" });
+  await batches.scan(scope, paseo);
+  await new ProjectBatches().scan(scope, paseo);
+  assert.equal(notifications.length, 1);
+});
+
+test("delivery holds model changes, confirms a matched turn, and never retries an uncertain submit", async (t) => {
+  const { scope, paseo, notifications } = await setup(t);
+  const deliveries = new Deliveries();
+  const planned = { provider: "codex", model: "sol", thinking: "high" };
+  let timeline: unknown[] = [];
+  paseo.agents.ref = () => ({
+    refresh: async () => ({ agent: { workspaceId: scope.id, provider: "codex", model: "astra", effectiveThinkingOptionId: "xhigh",
+      lastUsage: { inputTokens: 500, cachedInputTokens: 400, outputTokens: 20 } } }),
+    timeline: { refetch: async () => ({ entries: timeline }) },
+    send: async (text: string) => { notifications.push(text); },
+  }) as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  const target = { source: "run" as const, sourceId: randomUUID(), decision: "round", recipient: "parent", expected: planned, summaryFile: "/reports/result.json" };
+  const checkpoint = { title: "candidate", outcome: "completed", pending: "Check results", results: [{ name: "verify", status: "passed", summary: "x".repeat(1000) }] };
+  const held = await deliveries.request(scope, paseo, target, ["candidate", "result"], checkpoint);
+  assert.equal(held.status, "held");
+  assert.equal(held.actual?.thinking, "xhigh");
+  assert.equal(notifications.length, 0);
+  assert.equal(JSON.parse(await readFile(held.checkpointFile, "utf8")).results[0].summary.length, 320);
+  const sent = await deliveries.control(scope, paseo, held.id, "handoff", "next-owner");
+  assert.equal(sent.status, "submitted");
+  assert.equal(sent.previousRecipient, "parent");
+  assert.equal(sent.expected?.model, "sol");
+  assert.equal(sent.approvedModel?.model, "astra");
+  await deliveries.recordTurn(scope, paseo, "next-owner", "unrelated", "completed");
+  assert.equal((await deliveries.list(scope))[0].status, "submitted");
+  timeline = [{ turnId: "confirmed", timestamp: new Date().toISOString(), item: { type: "user_message", text: notifications[0] } }];
+  await deliveries.recordTurn(scope, paseo, "next-owner", "confirmed");
+  assert.equal((await deliveries.list(scope))[0].status, "started");
+  await deliveries.recordTurn(scope, paseo, "next-owner", "confirmed", "completed");
+  assert.equal((await deliveries.list(scope))[0].usage?.cachedInputTokens, 400);
+  const queued = await deliveries.request(scope, paseo, { ...target, sourceId: randomUUID() }, ["candidate", "other"], checkpoint, { manual: true });
+  await saveDocument(join(scope.directory, "deliveries", `${queued.id}.json`), { ...queued, status: "sending" });
+  const restarted = new Deliveries();
+  await restarted.recover(scope);
+  assert.equal((await restarted.list(scope)).find(({ id }) => id === queued.id)?.status, "review");
+  await assert.rejects(restarted.control(scope, paseo, queued.id, "approve"), /不可确认/);
+  assert.equal(notifications.length, 1);
 });

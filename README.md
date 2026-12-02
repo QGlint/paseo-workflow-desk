@@ -1,10 +1,10 @@
 # Workflow Desk for Paseo
 
-A workspace panel for building and running visual workflows with Codex agents, local commands, external supervisors, and review gates. Keep multiple runs, job logs and evidence, and verified knowledge together in the workspace where work happens.
+A workspace panel for building and running visual workflows with native Paseo agents, local commands, external supervisors, and review gates. Keep multiple runs, job logs and evidence, and verified knowledge together in the workspace where work happens.
 
 ## Install
 
-Use Paseo 0.18.2 or 0.18.1 and a configured native Codex provider. On the target daemon, enable plugins and install the repository:
+Use Paseo 0.18.2 or 0.18.1 and a configured provider, such as Codex or CodeBuddy. On the target daemon, enable plugins and install the repository:
 
 ```sh
 paseo plugin add git:QGlint/paseo-workflow-desk
@@ -25,7 +25,7 @@ Agent turns receive built-in instructions for verified results and evidence. Set
 
 ## Project tools in ordinary chats
 
-Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the project in. Its linked worktrees inherit the profile. Enable Paseo tool injection for Codex with `daemon.mcp.injectIntoAgents: true`. The profile is applied when a supported agent session opens, including sessions that have never opened the panel. Other projects use their existing session behavior. Keep the profile's instructions under project control.
+Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the project in. Its linked worktrees inherit the profile. Enable Paseo tool injection with `daemon.mcp.injectIntoAgents: true`. The profile is applied when a supported agent session opens, including sessions that have never opened the panel. Keep the profile's instructions under project control.
 
 ```json
 {
@@ -64,6 +64,24 @@ Set `callbackOnly` in the project profile to isolate model workers. Declare the 
 The main chat keeps its normal provider, tools and workspace access. Select an explicit provider and model for each guarded Agent node. Use a provider profile that supports Paseo's launch wrapper and disables host tools with `paseoTools.enabled: false`. Model workers require bubblewrap at `/usr/bin/bwrap`, Node.js at `/usr/bin/node`, and a password-protected Paseo TCP endpoint. Each worker has a private process view and temporary directory, with a read-only workspace and the declared live paths hidden. The wrapper also disables the native Codex shell tool when that provider is selected. Keep other provider tools and network services within the same trust boundary.
 
 Guarded workflows run jobs through host command profiles or the project's authorized acceptance stages. Agent nodes can review inputs and produce structured verdicts. Human workflow approvals happen on the board. Native provider permission prompts follow the configured provider mode. The plugin publishes a concise outcome in `.paseo/callback-results/` and sends the summary location to the main chat. The workbench can also start the same template with a selected callback recipient.
+
+## Frozen decisions and external supervisors
+
+Managed acceptance registers a candidate once per project and design scope. A second round name reuses the original run if the frozen revision, inputs, execution configuration, policy, and workflow agree. Set `acceptance.designScope` in the project profile to name the scope. The original recipient and job approvals remain attached to the run.
+
+For independent external work, choose **登记外部批次** in the workbench, call `wf_register_external_batch` from a project chat, or use the `batch.register` RPC. Supply a design scope, a stable batch UUID, an acceptance configuration, frozen input paths, and every expected member. A second UUID for the same decision returns the existing manifest. A different member list for an existing decision is rejected. This interface registers an independent batch. Official acceptance stages still use their authorized handoffs.
+
+Start each trusted supervisor from the registered checkout. Give it the manifest and its member name, and publish one atomic receipt to the member's `receiptFile`. Preserve the real command exit and supervisor result in separate fields when applicable. The manifest declares `deliveryOwner: "workflow-desk"`. A supervisor using this manifest publishes receipts and leaves conversation delivery to Workflow Desk. Intermediate receipts update the board. After all members settle, Workflow Desk creates a summary and one delivery record. Use [submit-receipt.mjs](examples/submit-receipt.mjs) for the portable receipt format.
+
+For a workflow graph, use `delivery: "manual"` to hold automated decision messages for user approval. At a join, set `decisionRecipient` to `"owner"` or the ID of a directly upstream Agent node to request that session's assessment. An approval node still requires its own decision. Delegated flows otherwise deliver the end-of-round outcome to the registered chat.
+
+## Delivery and continuation
+
+The board distinguishes an available summary, a held delivery, a notification accepted by Paseo, and a matching conversation turn when Paseo supplies that evidence. Uncertain submissions enter review and require reconciliation through the conversation. Approval and handoff preserve the original decision and recipient in the delivery record. A short continuation starts a new session in the same workspace with only the saved handoff path. The handoff contains the frozen candidate, a bounded set of results, the next decision, and evidence locations.
+
+On Paseo 0.18, reopening the workbench or its recipient session after a daemon restart resumes watching receipts on disk. Already submitted deliveries retain their IDs and uncertain submissions stay in review.
+
+Workflow Desk records provider, model, and reasoning selection when it registers a recipient or dispatches a node. Before automatic delivery it compares the recipient's current settings with that record. A mismatch holds the message until a user approves the current settings, selects another recipient, or starts a short continuation. For Paseo profiles whose agents should delegate without changing other sessions' settings, configure `paseoTools.disabledTools: ["update_agent"]` on the exact provider ID. This is a Paseo host-tool policy. The operator retains native UI controls. [Paseo provider tool policies](https://github.com/getpaseo/paseo/blob/v0.18.1/public-docs/mcp.md#limit-paseo-tools-by-provider)
 
 ## Migration and development
 

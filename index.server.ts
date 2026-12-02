@@ -5,13 +5,14 @@ import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  cancelJob, captureKnowledge, captureSchema, controlRun, importLegacy, nodeIdentity, nodeMetadataKey,
+  cancelJob, captureKnowledge, captureSchema, controlDelivery, controlRun, importLegacy, nodeIdentity, nodeMetadataKey, registerBatch,
   preferences, readEvidence, readJob, recallKnowledge, recallSchema, reviewReceipt, roundKeySchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
 } from "./shared/contracts.ts";
 import { effectiveReceipt, projectJob } from "./shared/receipt-outcome.ts";
 import { listRounds, reserveRound } from "./server/acceptance.ts";
 import { CallbackGuard, requireCallbackHost, validateCallbackTemplate } from "./server/callback-guard.ts";
 import { evidencePath } from "./server/context.ts";
+import { Deliveries, modelSelection } from "./server/deliveries.ts";
 import { isAgent } from "./server/graph.ts";
 import { Jobs } from "./server/jobs.ts";
 import { WorkspaceKnowledge } from "./server/knowledge.ts";
@@ -34,14 +35,23 @@ export default function contribute(server: PluginServerContext) {
     }
   };
   const jobs = new Jobs((scope) => notify(scope.id));
-  const workflows = new Workflows(jobs, notify);
-  const batches = new ProjectBatches(notify);
+  const deliveries = new Deliveries(notify);
+  const workflows = new Workflows(jobs, notify, deliveries);
+  const batches = new ProjectBatches(notify, deliveries);
   const callbackGuard = new CallbackGuard();
 
-  async function observe(scope: WorkspaceScope, paseo: PaseoApi) {
-    await workflows.watchReceipts(scope, paseo);
-    const runs = await workflows.listRuns(scope);
-    await Promise.all(runs.map((run) => workflows.recover(scope, paseo, run.id)));
+  const observing = new Map<string, Promise<void>>();
+  function observe(scope: WorkspaceScope, paseo: PaseoApi) {
+    const current = observing.get(scope.directory);
+    if (current) return current;
+    const next = (async () => {
+      await workflows.watchReceipts(scope, paseo);
+      await deliveries.recover(scope);
+      const runs = await workflows.listRuns(scope);
+      await Promise.all(runs.map((run) => workflows.recover(scope, paseo, run.id)));
+    })().finally(() => observing.delete(scope.directory));
+    observing.set(scope.directory, next);
+    return next;
   }
 
   async function scopeForAgent(agent: PluginHookAgent) {
@@ -106,6 +116,18 @@ export default function contribute(server: PluginServerContext) {
 
   async function relatedRounds(scope: WorkspaceScope, profile: ProjectProfile | null) {
     return profile?.acceptance ? listRounds(scope, profile) : [];
+  }
+
+  async function registerExternal(scope: WorkspaceScope, paseo: PaseoApi, profile: ProjectProfile, recipient: string, input: z.output<typeof batchRequest>) {
+    if (!profile.reports || profile.callbackOnly) throw new Error("当前项目未启用独立外部批次登记。");
+    const agent = (await paseo.agents.ref(recipient).refresh())?.agent;
+    if (!agent || agent.workspaceId !== scope.id || agent.archivedAt || agent.metadata?.[nodeMetadataKey]) {
+      throw new Error("请选择该工作区内的接收会话。");
+    }
+    const batch = await batches.create(scope, recipient, profile.fingerprint, profile.reports, input,
+      { projectRoot: profile.root, model: modelSelection(agent) });
+    batches.observe(batch.ownerScope ?? scope, paseo);
+    return batch;
   }
 
   async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string | null; completionCallback?: true }) {
@@ -192,11 +214,16 @@ export default function contribute(server: PluginServerContext) {
         const target = round ? roundScope(round) : scope;
         const run = await workflows.getRun(target, runId);
         if (!run || ((!round || run.callbackOnly) && run.parentId !== agent.id)) throw new Error("当前会话没有这个运行。");
+        const callbacks = (await deliveries.list(target)).filter(({ source, sourceId, recipient }) =>
+          source === "run" && sourceId === run.id && (recipient === agent.id || run.parentId === agent.id))
+          .map(({ decision, recipient, status, issue, turnId }) => ({ decision, recipient, status, issue, turnId }));
         if (run.callbackOnly) return { structuredContent: { id: run.id, status: run.status, roundKey: run.acceptance?.key,
-          callbackRecipient: run.parentId, callbackStatus: run.notifications.round ?? "pending" } };
+          callbackRecipient: callbacks.find(({ decision }) => decision === "round")?.recipient ?? run.parentId,
+          callbackStatus: callbacks.find(({ decision }) => decision === "round")?.status ?? run.notifications.round ?? "pending",
+          callbacks } };
         const work = await jobs.list(target);
         return { structuredContent: {
-          id: run.id, status: run.status, context: run.context, roundKey: run.acceptance?.key,
+          id: run.id, status: run.status, context: run.context, roundKey: run.acceptance?.key, callbacks,
           nodes: run.nodes.map(({ id, status, issue, evidence, attempts }) => {
             const raw = work.find(({ id: jobId }) => jobId === attempts.at(-1)?.jobId);
             const job = raw && projectJob(raw, run);
@@ -241,9 +268,20 @@ export default function contribute(server: PluginServerContext) {
             roundKey: input.roundKey, artifact: input.artifact, inputs: input.inputs, parentId: agent.id });
           return { structuredContent: { roundId: run.id, name: run.template.graph.name, status: run.status } };
         }
-        const batch = await batches.create(scope, agent.id, profile.fingerprint, profile.reports, batchRequest.parse(input));
-        batches.observe(scope, paseo);
+        const batch = await registerExternal(scope, paseo, profile, agent.id, batchRequest.parse(input));
+        if (batch.recipient !== agent.id) return { structuredContent: { batchId: batch.batchId, recipient: batch.recipient, status: batch.status, reused: true } };
         return { structuredContent: { ...batch, manifestFile: join(dirname(batch.summaryFile), "paseo-batch.json") } };
+      },
+    }),
+    defineAgentTool({
+      name: "wf_register_external_batch",
+      description: "Register a frozen decision and member list for a trusted external supervisor. Publish receipts to the manifest paths. Workflow Desk sends the only aggregate callback.",
+      input: registerBatch.input.shape.batch,
+      execute: async (input, { agent, paseo }) => {
+        const { scope, profile } = await requireProject(agent, paseo);
+        const batch = await registerExternal(scope, paseo, profile, agent.id, input);
+        return { structuredContent: { batchId: batch.batchId, recipient: batch.recipient, status: batch.status,
+          manifestFile: batch.recipient === agent.id ? join(dirname(batch.summaryFile), "paseo-batch.json") : undefined } };
       },
     }),
     defineAgentTool({
@@ -283,20 +321,22 @@ export default function contribute(server: PluginServerContext) {
         const { profile } = await readProject(scope.cwd);
         if (!profile) {
           if (!(await workflows.listTemplates(scope)).length) return;
+          void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
           return { ...request, tools: [...request.tools, ...dispatchTools], appendSystemPrompt: [
             ...(request.appendSystemPrompt ?? []),
             "Start workspace workflows only on user request. Use wf_project_templates and wf_start_template to delegate, report the run ID, and wait for the outcome callback.",
           ] };
         }
+        void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
         let prompt: string;
         if (profile.callbackOnly) {
-          void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
           prompt = "When the user requests a project workflow, use wf_project_templates and wf_start_template to delegate the complete run. End your turn after reporting the run ID. Workflow Desk owns subsequent dispatch and sends the outcome to the registered chat.";
         } else {
           batches.observe(scope, paseo);
           prompt = profile.acceptance
             ? "Start managed acceptance only on user request. Supply the stable round ID and declared artifact. Workflow Desk owns scheduled stages, the board owns human approvals, and the registered chat receives the final summary."
-            : "Start workflows only on user request. For a complete template run use wf_start_template, report the run ID and wait for its outcome. Register standalone jobs together with wf_batch_create before launching them.";
+            : "Start workflows only on user request. For a complete template run use wf_start_template, report the run ID and wait for its outcome.";
+          if (profile.reports) prompt += " For independent jobs using a trusted supervisor, register the complete member list for the frozen decision with wf_register_external_batch before launching any member. Have the supervisor publish receipts to the manifest and wait for the aggregate callback after dispatch.";
         }
         return { ...request, env: { ...request.env, WORKFLOW_DESK_PROJECT_ROOT: profile.root },
           tools: [...request.tools, ...(profile.callbackOnly ? dispatchTools : projectTools)], appendSystemPrompt: [
@@ -334,13 +374,21 @@ export default function contribute(server: PluginServerContext) {
       ],
         tools: [...request.tools, recallTool, captureTool] };
     }),
-    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+    server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+      if (turnId && agent.workspaceId) {
+        const scope = scopeForDirectory(agent.workspaceId, await realpath(agent.cwd));
+        void deliveries.recordTurn(scope, paseo, agent.id, turnId).catch((error) => console.error("workflow-desk: could not record callback turn", error));
+      }
       const identity = nodeIdentity.safeParse(agent.metadata[nodeMetadataKey]);
       if (!identity.success || identity.data.workspaceId !== agent.workspaceId) return;
       const scope = scopeForDirectory(identity.data.workspaceId, await realpath(agent.cwd));
       await workflows.turnStarted(scope, identity.data, agent.id, turnId);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+      if (turnId && agent.workspaceId) {
+        const scope = scopeForDirectory(agent.workspaceId, await realpath(agent.cwd));
+        void deliveries.recordTurn(scope, paseo, agent.id, turnId, outcome.kind).catch((error) => console.error("workflow-desk: could not record callback outcome", error));
+      }
       const identity = nodeIdentity.safeParse(agent.metadata[nodeMetadataKey]);
       if (!identity.success || identity.data.workspaceId !== agent.workspaceId) return;
       const scope = scopeForDirectory(identity.data.workspaceId, await realpath(agent.cwd));
@@ -353,20 +401,30 @@ export default function contribute(server: PluginServerContext) {
   server.handle(workspaceState, async ({ workspaceId }, { paseo }) => {
     const scope = await workspaceScope(paseo, workspaceId);
     await observe(scope, paseo);
-    const [templates, runs, work, chatBatches, agents, { profile, issue }] = await Promise.all([
-      workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), batches.list(scope), paseo.agents.list(), readProject(scope.cwd),
+    const [templates, runs, work, chatBatches, outbox, agents, { profile, issue }] = await Promise.all([
+      workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), batches.list(scope), deliveries.list(scope), paseo.agents.list(), readProject(scope.cwd),
     ]);
     if (profile?.reports) batches.observe(scope, paseo);
     if (profile?.acceptance) projectObservers.get(profile.root)?.workspaces.add(scope.id);
     const related = (await relatedRounds(scope, profile)).filter((round) => round.workspaceId !== workspaceId);
-    await Promise.all(related.map(async (round) => {
+    const otherWorkspaces = new Map<string, { scope: WorkspaceScope; runIds: Set<string> }>();
+    for (const round of related) {
       const original = roundScope(round);
       if (profile) projectObservers.get(profile.root)?.workspaces.add(original.id);
-      const run = await workflows.getRun(original, round.id);
-      if (!run) return;
-      await workflows.recover(original, paseo, round.id);
-      runs.push((await workflows.getRun(original, round.id)) ?? run);
-      work.push(...(await jobs.list(original)).filter((job) => job.runId === run.id));
+      const group = otherWorkspaces.get(original.directory) ?? { scope: original, runIds: new Set() };
+      group.runIds.add(round.id);
+      otherWorkspaces.set(original.directory, group);
+    }
+    await Promise.all([...otherWorkspaces.values()].map(async ({ scope: original, runIds }) => {
+      await deliveries.recover(original);
+      const owned = await Promise.all([...runIds].map(async (id) => {
+        await workflows.recover(original, paseo, id);
+        return workflows.getRun(original, id);
+      }));
+      const [otherJobs, otherDeliveries] = await Promise.all([jobs.list(original), deliveries.list(original)]);
+      runs.push(...owned.filter((run) => run !== null));
+      work.push(...otherJobs.filter(({ runId }) => runIds.has(runId)));
+      outbox.push(...otherDeliveries.filter(({ source, sourceId }) => source === "run" && runIds.has(sourceId)));
     }));
     const runsById = new Map(runs.map((run) => [run.id, run]));
     return {
@@ -379,6 +437,8 @@ export default function contribute(server: PluginServerContext) {
       runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       jobs: work.map((job) => projectJob(job, runsById.get(job.runId))).sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
       batches: chatBatches,
+      deliveries: outbox.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      externalRegistration: Boolean(profile?.reports && !profile.callbackOnly),
       parents: agents.entries.map(({ agent }) => agent)
         .filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && !agent.metadata?.[nodeMetadataKey])
         .map((agent) => ({ id: agent.id, title: agent.title || agent.id, provider: agent.provider })),
@@ -458,6 +518,16 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(reviewReceipt, async ({ workspaceId, jobId, receipt }, { paseo }) =>
     workflows.reviewExternal(await workspaceScope(paseo, workspaceId), jobId, receipt));
+  server.handle(controlDelivery, async ({ workspaceId, deliveryId, action, targetAgentId }, { paseo }) =>
+    deliveries.control(await workspaceScope(paseo, workspaceId), paseo, deliveryId, action, targetAgentId));
+  server.handle(registerBatch, async ({ workspaceId, recipient, batch }, { paseo }) => {
+    const scope = await workspaceScope(paseo, workspaceId);
+    const profile = await projectProfile(scope.cwd);
+    if (!profile) throw new Error("项目未配置外部批次。");
+    const registered = await registerExternal(scope, paseo, profile, recipient, batch);
+    return { batchId: registered.batchId, workspaceId: registered.ownerScope?.id ?? scope.id, recipient: registered.recipient,
+      manifestFile: join(dirname(registered.summaryFile), "paseo-batch.json") };
+  });
   server.handle(importLegacy, async ({ workspaceId }, { paseo }) => {
     const result = await importLegacyWorkspace(await workspaceScope(paseo, workspaceId));
     notify(workspaceId);

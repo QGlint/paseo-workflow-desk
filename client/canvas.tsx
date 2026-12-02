@@ -229,6 +229,8 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
         value={Array.isArray(graph.inputs) ? graph.inputs.join("\n") : ""}
         onChangeText={(value) => change({ ...graph, inputs: value.split(/\r?\n/) })} />
       <Row>
+        <Action theme={theme} title={graph.delivery === "manual" ? "回调等待确认" : "自动投递决策"} selected={graph.delivery === "manual"}
+          onPress={() => change({ ...graph, delivery: graph.delivery === "manual" ? "automatic" : "manual" })} />
         <Action theme={theme} title="新增角色" onPress={() => add("agent")} />
         <Action theme={theme} title="新增上下文" onPress={() => add("task")} />
         {["command", "external", "join", "approval", "proxy"].map((kind) =>
@@ -274,8 +276,16 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
           <Field theme={theme} label="超时秒数" keyboardType="numeric" value={String(node.data.timeoutSeconds ?? "")}
             onChangeText={(text) => update(node.id, (value) => ({ ...value, data: { ...value.data, timeoutSeconds: text ? Number(text) : undefined } }))} />
         </>}
-        {node.kind === "join" && <Action theme={theme} title={node.data.notify ? "结算后通知父 Agent" : "结算后只更新面板"}
-          selected={node.data.notify} onPress={() => update(node.id, (value) => ({ ...value, data: { ...value.data, notify: !value.data.notify } }))} />}
+        {node.kind === "join" && <>
+          <Label theme={theme} muted>汇合后由谁继续判断</Label>
+          <Row>{[{ id: "", label: "留在画板" }, { id: "owner", label: "发起会话" }, ...graph.nodes
+            .filter((source) => ["agent", "parent"].includes(source.kind) && graph.lines.some((line) => line.target === node.id
+              && line.sourceHandle === "flow-out" && (line.source === source.id || graph.nodes.some((alias) => alias.id === line.source && alias.proxySourceId === source.id))))
+            .map((source) => ({ id: source.id, label: source.data.label }))].map((target) =>
+            <Action key={target.id} theme={theme} title={target.label}
+              selected={target.id === (node.data.decisionRecipient ?? (node.data.notify ? "owner" : ""))}
+              onPress={() => update(node.id, (value) => ({ ...value, data: { ...value.data, notify: undefined, decisionRecipient: target.id || undefined } }))} />)}</Row>
+        </>}
         {node.kind === "proxy" && <Row>{graph.nodes.filter((role) => ["agent", "parent"].includes(role.kind)).map((role) =>
           <Action key={role.id} theme={theme} title={role.data.label} selected={node.proxySourceId === role.id}
             onPress={() => update(node.id, (value) => ({ ...value, proxySourceId: role.id }))} />)}</Row>}

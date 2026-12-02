@@ -24,6 +24,7 @@ export const nodeSchema = z.object({
     evidence: z.array(z.string().max(512)).max(32).optional(),
     timeoutSeconds: z.number().int().min(1).max(86400).optional(),
     notify: z.boolean().optional(),
+    decisionRecipient: id.optional(),
   }).passthrough(),
 }).passthrough();
 
@@ -44,16 +45,20 @@ export const graphSchema = z.object({
   lines: z.array(lineSchema).max(600),
   inputs: z.array(z.string().max(512)).max(32).optional(),
   instructions: z.string().max(6000).optional(),
+  delivery: z.enum(["automatic", "manual"]).optional(),
 }).passthrough();
 
 export const templateSchema = z.object({ id: uuid, revision: z.number().int().positive(), graph: graphSchema });
 const nodeStatus = z.enum(["pending", "dispatching", "running", "passed", "failed", "skipped", "review", "approval", "canceled"]);
+export const modelSelectionSchema = z.object({ provider: id, model: id, thinking: id.optional() });
+export type ModelSelection = z.output<typeof modelSelectionSchema>;
 export const attemptSchema = z.object({
   number: z.number().int().positive(),
   agentId: id.optional(),
   jobId: uuid.optional(),
   turnId: z.string().nullable(),
   dispatchTime: z.string(),
+  model: modelSelectionSchema.optional(),
   result: z.object({ outcome: z.enum(["completed", "failed", "canceled"]), output: z.string() }).optional(),
 });
 export const runNodeSchema = z.object({
@@ -109,6 +114,7 @@ export const acceptanceDefinitionSchema = z.object({
   agentsCommit: policyRevisionSchema.shape.agentsCommit,
   stages: z.record(z.string(), acceptanceStageSchema),
   requiresArtifact: z.boolean().default(false),
+  designScope: roundKeySchema.optional(),
 });
 export const acceptanceSchema = z.object({
   key: roundKeySchema, artifact: z.string(), runner: z.string(), runnerSha256: digest, reports: z.string(),
@@ -141,6 +147,7 @@ export const runSchema = z.object({
   acceptance: acceptanceSchema.optional(),
   callbackOnly: digest.optional(),
   completionCallback: z.literal(true).optional(),
+  callbackModel: modelSelectionSchema.optional(),
   provider: z.string(),
   modeId: z.string().optional(),
   thinkingOptionId: z.string().optional(),
@@ -171,7 +178,8 @@ export const jobSchema = z.object({
 export const nodeIdentity = z.object({ workspaceId: id, runId: uuid, nodeId: id, attempt: z.number().int().positive() });
 export const nodeMetadataKey = "workflow-desk.node";
 
-export const batchMemberResultSchema = receiptSchema.pick({ gate: true, exitCode: true, summary: true, pid: true, executionHost: true }).extend({
+export const batchMemberResultSchema = receiptSchema.pick({ gate: true, exitCode: true, summary: true, pid: true, executionHost: true,
+  processName: true, signal: true, supervisor: true, startedAt: true }).extend({
   name: id, status: z.enum(["completed", "failed", "review"]),
 });
 export const batchViewSchema = z.object({
@@ -182,12 +190,27 @@ export const batchViewSchema = z.object({
 });
 export type BatchView = z.output<typeof batchViewSchema>;
 
+export const deliverySchema = z.object({
+  id: uuid, source: z.enum(["run", "batch"]), sourceId: uuid, decision: z.string(), recipient: id,
+  expected: modelSelectionSchema.optional(), actual: modelSelectionSchema.optional(),
+  status: z.enum(["held", "sending", "submitted", "started", "finished", "review"]),
+  issue: z.string().optional(), summaryFile: z.string(), checkpointFile: z.string(), createdAt: z.string(),
+  protected: z.boolean().optional(),
+  previousRecipient: id.optional(), approvedAt: z.string().optional(), approvedModel: modelSelectionSchema.optional(),
+  submittedAt: z.string().optional(), startedAt: z.string().optional(), finishedAt: z.string().optional(), turnId: id.optional(),
+  outcome: z.enum(["completed", "failed", "canceled"]).optional(),
+  usage: z.object({ inputTokens: z.number().nonnegative(), cachedInputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative() }).optional(),
+});
+export type Delivery = z.output<typeof deliverySchema>;
+
 export const workspaceState = defineRpc({
   name: "workspace.state", input: scope,
   output: z.object({
     templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(),
     acceptanceTemplate: uuid.optional(), callbackOnly: z.boolean().optional(), requiresArtifact: z.boolean().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
     batches: z.array(batchViewSchema).default([]),
+    deliveries: z.array(deliverySchema).default([]),
+    externalRegistration: z.boolean().optional(),
     parents: z.array(z.object({ id, title: z.string(), provider: z.string() })),
   }),
 });
@@ -228,6 +251,25 @@ export const reviewReceipt = defineRpc({
   name: "job.review-receipt",
   input: scope.extend({ jobId: uuid, receipt: receiptSchema }),
   output: runSchema,
+});
+export const controlDelivery = defineRpc({
+  name: "delivery.control",
+  input: scope.extend({ deliveryId: uuid, action: z.enum(["approve", "handoff", "fresh"]), targetAgentId: id.optional() }),
+  output: deliverySchema,
+});
+export const externalBatchRequest = z.object({
+  batchId: uuid,
+  label: z.string().trim().min(1).max(120).refine((value) => !/[\r\n]/.test(value)),
+  members: z.array(z.string().regex(/^[a-zA-Z\d][a-zA-Z\d_-]{0,63}$/)).min(1).max(32),
+  configuration: z.string().trim().min(1).max(500),
+  inputs: z.array(z.string().min(1).max(512)).max(32).default([]),
+  designScope: roundKeySchema.optional(),
+  delivery: z.enum(["automatic", "manual"]).optional(),
+});
+export const registerBatch = defineRpc({
+  name: "batch.register",
+  input: scope.extend({ recipient: id, batch: externalBatchRequest.extend({ designScope: roundKeySchema }) }),
+  output: z.object({ batchId: uuid, workspaceId: id, recipient: id, manifestFile: z.string() }),
 });
 export const importLegacy = defineRpc({
   name: "workspace.import-legacy", input: scope,

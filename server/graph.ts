@@ -128,6 +128,11 @@ export function validateRunnableGraph(input: Graph): void {
     if (node.kind === "join" && (incoming.length < 2 || incoming.some((line) => line.condition?.type === "fail"))) {
       throw new Error("汇合节点需要至少两条普通或通过的入边。");
     }
+    const recipient = node.data.decisionRecipient;
+    if (recipient && (node.kind !== "join" || (recipient !== "owner" && (!incoming.some(({ source }) => source === recipient)
+      || !graph.nodes.some((source) => source.id === recipient && isAgent(source)))))) {
+      throw new Error("汇合决策的接收者必须是流程发起会话或直接上游角色。");
+    }
     const feedback = feedbackFor(graph, node.id);
     if (feedback) {
       const members = new Set(feedback.ids);

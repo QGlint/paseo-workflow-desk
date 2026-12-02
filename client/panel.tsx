@@ -4,10 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
 import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, reviewReceipt, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
-  type BatchView, type Graph, type Job, type Run, type Template, type WorkspaceState } from "../shared/contracts.ts";
+  type BatchView, type Delivery, type Graph, type Job, type Run, type Template, type WorkspaceState } from "../shared/contracts.ts";
 import { effectiveReceipt } from "../shared/receipt-outcome.ts";
 import { ActivityBoard } from "./activity.tsx";
 import { BatchDetail, callbackStatusText } from "./batch-detail.tsx";
+import { DeliveryCard, deliveryLabels, modelLabel } from "./delivery.tsx";
+import { RegisterBatch } from "./register-batch.tsx";
 import { useWorkspaceAgentSelection } from "./selection.ts";
 import { CanvasEditor, GraphCanvas, initialGraph, starterGraph } from "./canvas.tsx";
 import { KnowledgePanel } from "./knowledge.tsx";
@@ -100,8 +102,8 @@ function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelPro
   </Box>;
 }
 
-function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, initialAttempt }: Pick<PluginWorkspacePanelProps, "theme" | "workspaceId" | "navigation"> & {
-  run: Run; jobs: Job[]; initialNodeId?: string; initialAttempt?: number;
+function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, initialAttempt, deliveries = [], recipients = [] }: Pick<PluginWorkspacePanelProps, "theme" | "workspaceId" | "navigation"> & {
+  run: Run; jobs: Job[]; initialNodeId?: string; initialAttempt?: number; deliveries?: Delivery[]; recipients?: WorkspaceState["parents"];
 }) {
   const control = useRpc(controlRun);
   const readArtifact = useRpc(readEvidence);
@@ -173,7 +175,8 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, i
         <Action theme={theme} title="收起证据" onPress={() => setArtifact(null)} />
       </Row>
     </Box>}
-    {Object.values(run.notifications).includes("review") && <Label theme={theme}>有通知待核对。</Label>}
+    {!deliveries.length && Object.values(run.notifications).includes("review") && <Label theme={theme}>有通知待核对。</Label>}
+    {deliveries.map((delivery) => <DeliveryCard key={delivery.id} theme={theme} workspaceId={workspaceId} delivery={delivery} recipients={recipients} />)}
     {activeNode?.status === "review" && <Row><Action theme={theme} title="重试待核对节点" disabled={busy} onPress={() => void act("retry")} /></Row>}
     {activeNode?.issue && <Label theme={theme}>{activeNode.issue}</Label>}
     {error && <Label theme={theme}>{error}</Label>}
@@ -184,6 +187,7 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, i
     {attempt?.agentId && <Box theme={theme}>
       <Label theme={theme} strong>Agent 输出</Label>
       <Label theme={theme} muted>{attempt.agentId}</Label>
+      {attempt.model && <Label theme={theme} muted>{`派发模型 ${modelLabel(attempt.model)}`}</Label>}
       {attention === "permission" && <Label theme={theme}>正在等待原生 Agent 会话中的权限确认。</Label>}
       {navigation && <Row><Action theme={theme} title="打开 Agent" onPress={() => navigation.openAgent({ agentId: attempt.agentId! })} /></Row>}
       <Text selectable style={{ color: theme.colors.foreground }}>{attempt.result?.output || "等待轮次输出…"}</Text>
@@ -207,8 +211,9 @@ function AgentFlows({ theme, workspaceId, navigation, agentId, data }: AgentFlow
   const flows = useMemo(() => {
     const options: AgentFlow[] = [];
     if (!data) return options;
+    const delivered = new Set(data.deliveries.filter(({ recipient }) => recipient === agentId).map(({ source, sourceId }) => `${source}:${sourceId}`));
     for (const run of data.runs) {
-      const owned = run.parentId === agentId;
+      const owned = run.parentId === agentId || delivered.has(`run:${run.id}`);
       const node = owned ? undefined : run.nodes.find(({ attempts }) => attempts.some((attempt) => attempt.agentId === agentId));
       if (!owned && !node) continue;
       const role = node && run.template.graph.nodes.find(({ id }) => id === node.id)?.data.label;
@@ -217,9 +222,10 @@ function AgentFlows({ theme, workspaceId, navigation, agentId, data }: AgentFlow
         label: [role, statusText[run.status]].filter(Boolean).join(" · "), priority: (owned ? 0 : 2) + Number(!active),
         run, nodeId: node?.id, attempt: node?.attempts.find((attempt) => attempt.agentId === agentId)?.number });
     }
-    for (const batch of data.batches.filter(({ recipient }) => recipient === agentId)) {
+    for (const batch of data.batches.filter(({ recipient, batchId }) => recipient === agentId || delivered.has(`batch:${batchId}`))) {
+      const delivery = data.deliveries.find((record) => record.source === "batch" && record.sourceId === batch.batchId);
       options.push({ id: `batch:${batch.batchId}`, name: batch.label, createdAt: batch.createdAt,
-        label: callbackStatusText[batch.status], priority: Number(batch.status === "sent"), batch });
+        label: delivery ? deliveryLabels[delivery.status] : callbackStatusText[batch.status], priority: Number(batch.status === "sent"), batch });
     }
     return options.sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
   }, [agentId, data]);
@@ -234,8 +240,11 @@ function AgentFlows({ theme, workspaceId, navigation, agentId, data }: AgentFlow
       onPress={() => select(flow.id)} />)}</Row>}
     {"run" in selected
       ? <RunDetail key={selected.id} theme={theme} navigation={navigation} workspaceId={selected.run.workspaceId ?? workspaceId}
-        run={selected.run} jobs={data.jobs} initialNodeId={selected.nodeId} initialAttempt={selected.attempt} />
-      : <BatchDetail key={selected.id} theme={theme} batch={selected.batch} />}
+        run={selected.run} jobs={data.jobs} initialNodeId={selected.nodeId} initialAttempt={selected.attempt}
+        deliveries={data.deliveries.filter((entry) => entry.source === "run" && entry.sourceId === selected.run.id)}
+        recipients={selected.run.workspaceId && selected.run.workspaceId !== workspaceId ? [] : data.parents} />
+      : <BatchDetail key={selected.id} theme={theme} workspaceId={workspaceId} batch={selected.batch} recipients={data.parents}
+        delivery={data.deliveries.find((entry) => entry.source === "batch" && entry.sourceId === selected.batch.batchId)} />}
   </View>;
 }
 
@@ -287,7 +296,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const projectTemplate = projectTemplates.some((record) => record.id === template?.id);
   const managed = Boolean(template && template.id === snapshot.data?.acceptanceTemplate);
   const callbackOnly = Boolean(snapshot.data?.callbackOnly);
-  const parents = (snapshot.data?.parents ?? []).filter(({ provider }) => managed || callbackOnly || provider === "codex" || provider.startsWith("codex/"));
+  const parents = snapshot.data?.parents ?? [];
   const parent = parents.find(({ id }) => id === parentId)
     ?? parents.find(({ id }) => id === observedAgent)
     ?? (managed ? undefined : parents[0]);
@@ -381,6 +390,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
           : <AgentFlows key={agentId} theme={theme} navigation={navigation} workspaceId={workspaceId} agentId={agentId} data={snapshot.data} />} />}
       {tabState.section === "canvas" && <>
         {snapshot.data?.projectIssue && <Label theme={theme}>{snapshot.data.projectIssue}</Label>}
+        {snapshot.data?.externalRegistration && <RegisterBatch theme={theme} workspaceId={workspaceId} recipients={snapshot.data.parents} />}
         <Row>
           {projectTemplates.map((record) => <Action key={record.id} theme={theme} title={record.graph.name}
             selected={record.id === template?.id} disabled={dirty} onPress={() => selectTemplate(record)} />)}
@@ -411,7 +421,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         </Row> : callbackOnly ? <Label theme={theme} muted>请先打开接收回调的主会话。</Label> : managed ? <Row>
           <Label theme={theme} muted>回调保存至轮次摘要</Label>
           {parents.length > 0 && <Action theme={theme} title="选择回调会话" onPress={() => setShowParents(!showParents)} />}
-        </Row> : <Label theme={theme} muted>在当前工作区打开一个 Codex 会话，再运行流程。</Label>}
+        </Row> : <Label theme={theme} muted>在当前工作区打开一个会话，再运行流程。</Label>}
         {managed && <>
           <Field theme={theme} label="设计轮次编号" value={roundKey} onChangeText={setRoundKey} placeholder="例如 Nexum-DDR11" />
           {snapshot.data?.requiresArtifact && <Field theme={theme} label="候选源包路径" value={artifactInput} onChangeText={setArtifactInput} />}
@@ -425,7 +435,9 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
       </>}
       {tabState.section === "detail" && <>
         {currentRun
-          ? <RunDetail key={currentRun.id} theme={theme} workspaceId={currentRun.workspaceId ?? workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []} />
+          ? <RunDetail key={currentRun.id} theme={theme} workspaceId={currentRun.workspaceId ?? workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []}
+            deliveries={snapshot.data?.deliveries.filter((entry) => entry.source === "run" && entry.sourceId === currentRun.id)}
+            recipients={currentRun.workspaceId && currentRun.workspaceId !== workspaceId ? [] : snapshot.data?.parents} />
           : <Label theme={theme} muted>{snapshot.isPending ? "正在读取运行…" : "该运行已不可用。"}</Label>}
       </>}
       {tabState.section === "knowledge" && <KnowledgePanel theme={theme} workspaceId={workspaceId} />}

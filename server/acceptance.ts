@@ -5,6 +5,7 @@ import { z } from "zod";
 import { acceptanceSchema, authorizationSchema, frozenContextSchema, roundKeySchema, templateSchema,
   type GraphNode, type Run, type RunNode, type Template } from "../shared/contracts.ts";
 import { evidencePath, freeze, git, sha256 } from "./context.ts";
+import { decisionHash, serializeDecision } from "./decisions.ts";
 import { executionGraph, flowLines } from "./graph.ts";
 import { inside, type ProjectProfile } from "./projects.ts";
 import { isMissing, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
@@ -30,7 +31,24 @@ export async function listRounds(scope: WorkspaceScope, profile: ProjectProfile)
   const files = await readdir(directory).catch((error) => { if (isMissing(error)) return []; throw error; });
   const rounds = await Promise.all(files.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
     .map((name) => readDocument(join(directory, name), roundSchema)));
-  return rounds.filter((round) => round !== null);
+  return [...new Map(rounds.filter((round) => round !== null).map((round) => [round.id, round])).values()];
+}
+
+function decisionIdentity(round: Round) {
+  const graph = executionGraph(round.template.graph);
+  return decisionHash({
+    scope: round.acceptance.definition.designScope ?? round.template.id,
+    revision: round.context.revision,
+    inputs: round.context.inputs,
+    artifact: round.acceptance.artifact,
+    runner: round.acceptance.runnerSha256,
+    definition: round.acceptance.definition,
+    policy: round.acceptance.policy,
+    instructions: graph.instructions,
+    delivery: graph.delivery,
+    nodes: graph.nodes.map(({ id, kind, data }) => ({ id, kind, data })),
+    lines: graph.lines.map(({ source, target, sourceHandle, targetHandle, condition }) => ({ source, target, sourceHandle, targetHandle, condition })),
+  });
 }
 
 function validateDefinition(profile: NonNullable<ProjectProfile["acceptance"]>, template: Template, guarded: boolean) {
@@ -96,25 +114,20 @@ export async function reserveRound(scope: WorkspaceScope, profile: ProjectProfil
     acceptance: { key: roundKey, artifact, runner, runnerSha256: await sha256(runner), reports: profile.reports,
       policy: { fingerprint: profile.fingerprint, agentsCommit: definition.agentsCommit }, definition },
   };
-  function reuse(prior: Round | null) {
-    if (!prior || prior.context.inputFingerprint !== requested.context.inputFingerprint
-      || prior.template.id !== template.id || prior.template.revision !== template.revision
-      || prior.acceptance.artifact !== artifact || prior.acceptance.policy.fingerprint !== profile.fingerprint
-      || prior.acceptance.runnerSha256 !== requested.acceptance.runnerSha256) {
-      throw new Error(`设计轮次 ${roundKey} 已绑定到另一份冻结候选。请使用新的轮次编号。`);
+  const identity = decisionIdentity(requested);
+  return serializeDecision(registry(scope, profile), async () => {
+    const prior = await readDocument(marker, roundSchema);
+    if (prior) {
+      if (decisionIdentity(prior) !== identity) throw new Error(`设计轮次 ${roundKey} 已绑定到另一份冻结候选。请使用新的轮次编号。`);
+      return prior;
     }
-    return prior;
-  }
-  const prior = await readDocument(marker, roundSchema);
-  if (prior) return reuse(prior);
-  await verifyCandidate(scope, requested);
-  try {
-    await saveDocument(marker, requested, true);
-    return requested;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return reuse(await readDocument(marker, roundSchema));
-  }
+    const matched = (await listRounds(scope, profile))
+      .filter((round) => decisionIdentity(round) === identity).sort((a, b) => a.id.localeCompare(b.id))[0];
+    if (!matched) await verifyCandidate(scope, requested);
+    const decision = matched ?? requested;
+    await saveDocument(marker, decision, true);
+    return decision;
+  });
 }
 
 export async function verifyCandidate(scope: WorkspaceScope, run: Pick<Run, "context" | "acceptance">) {
