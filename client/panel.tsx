@@ -301,7 +301,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
             <Text style={{ fontSize: 13, fontWeight: selected ? "600" : "400", color: selected ? theme.colors.foreground : theme.colors.foregroundMuted }}>{views[view]}</Text>
           </Pressable>;
         })}</Row>
-        <Label theme={theme} muted>{callbackOnly ? "强制回调 · " : ""}{workspaceName ?? "当前工作区"}</Label>
+        <Label theme={theme} muted>{callbackOnly ? "执行代理隔离 · " : ""}{workspaceName ?? "当前工作区"}</Label>
       </View>
       {snapshot.error && <Label theme={theme}>{errorText(snapshot.error)}</Label>}
       {error && <Label theme={theme}>{error}</Label>}
@@ -350,7 +350,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         {parent ? <Row>
           <Label theme={theme} muted>{managed || callbackOnly ? `回调至 ${parent.title}` : parent.title}</Label>
           {(managed || parents.length > 1) && <Action theme={theme} title="切换父 Agent" onPress={() => setShowParents(!showParents)} />}
-        </Row> : callbackOnly ? <Label theme={theme} muted>请先打开受保护的回调会话。</Label> : managed ? <Row>
+        </Row> : callbackOnly ? <Label theme={theme} muted>请先打开接收回调的主会话。</Label> : managed ? <Row>
           <Label theme={theme} muted>回调保存至轮次摘要</Label>
           {parents.length > 0 && <Action theme={theme} title="选择回调会话" onPress={() => setShowParents(!showParents)} />}
         </Row> : <Label theme={theme} muted>在当前工作区打开一个 Codex 会话，再运行流程。</Label>}

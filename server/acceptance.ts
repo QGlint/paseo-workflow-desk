@@ -5,7 +5,7 @@ import { z } from "zod";
 import { acceptanceSchema, authorizationSchema, frozenContextSchema, roundKeySchema, templateSchema,
   type GraphNode, type Run, type RunNode, type Template } from "../shared/contracts.ts";
 import { evidencePath, freeze, git, sha256 } from "./context.ts";
-import { flowLines } from "./graph.ts";
+import { executionGraph, flowLines } from "./graph.ts";
 import { inside, type ProjectProfile } from "./projects.ts";
 import { isMissing, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
 import type { Jobs } from "./jobs.ts";
@@ -33,9 +33,14 @@ export async function listRounds(scope: WorkspaceScope, profile: ProjectProfile)
   return rounds.filter((round) => round !== null);
 }
 
-function validateDefinition(profile: NonNullable<ProjectProfile["acceptance"]>, template: Template) {
+function validateDefinition(profile: NonNullable<ProjectProfile["acceptance"]>, template: Template, guarded: boolean) {
   const allowed = new Set(["start", "external", "join", "approval", "end"]);
-  const nodes = template.graph.nodes;
+  if (guarded) {
+    allowed.add("agent");
+    allowed.add("parent");
+  }
+  const graph = executionGraph(template.graph);
+  const nodes = graph.nodes;
   const externals = nodes.filter(({ kind }) => kind === "external");
   const ids = new Set(externals.map(({ id }) => id));
   const stages = Object.entries(profile.stages);
@@ -43,7 +48,7 @@ function validateDefinition(profile: NonNullable<ProjectProfile["acceptance"]>, 
     || stages.length !== ids.size || stages.some(([id]) => !ids.has(id))) {
     throw new Error("受管模板必须明确授权每个外部节点。");
   }
-  const edges = flowLines(template.graph);
+  const edges = flowLines(graph);
   for (const [id, stage] of stages) {
     const parents = new Set<string>();
     const queue = [id];
@@ -70,7 +75,7 @@ export async function reserveRound(scope: WorkspaceScope, profile: ProjectProfil
   const definition = profile.acceptance;
   if (!definition || definition.templateId !== template.id || !profile.reports) throw new Error("项目未配置此受管模板。");
   const roundKey = roundKeySchema.parse(options.roundKey);
-  validateDefinition(definition, template);
+  validateDefinition(definition, template, Boolean(profile.callbackOnly));
   if (!isAbsolute(definition.executor) || isAbsolute(definition.runner)) throw new Error("验收执行器路径无效。");
   const runner = resolve(profile.root, await evidencePath(profile.root, definition.runner));
   await realpath(definition.executor);

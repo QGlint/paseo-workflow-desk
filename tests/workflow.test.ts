@@ -442,7 +442,7 @@ test("joint callback waits for bundled work and counts a missing tool exit as re
   assert.match(notifications[0], /review pass=1 fail=0 review=1/);
 });
 
-test("callback-only runs publish one terminal summary for the protected receiver", async (t) => {
+test("callback-only runs publish one terminal summary for the original chat", async (t) => {
   const { scope, engine, notifications, paseo } = await setup(t);
   paseo.agents.ref = () => ({
     refresh: async () => ({ agent: { id: "parent", workspaceId: scope.id, provider: "codebuddy-code", model: "minimax-m2.7" } }),
@@ -472,7 +472,29 @@ test("callback-only runs publish one terminal summary for the protected receiver
   await assert.rejects(engine.start(scope, paseo, { ...options, callbackOnly: undefined }, settings), /绑定/);
 });
 
-test("callback-only profiles reject host MCP, unwrapped receivers, and unmanaged execution", async (t) => {
+test("a delegated ordinary template returns immediately and sends one outcome to its non-Codex parent", async (t) => {
+  const { scope, engine, notifications, paseo } = await setup(t);
+  paseo.agents.ref = () => ({
+    refresh: async () => ({ agent: { id: "parent", workspaceId: scope.id, provider: "codebuddy-code", model: "minimax-m2.7" } }),
+    send: async (message: string) => { notifications.push(message); },
+  }) as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  const template = await engine.writeTemplate(scope, graph([
+    node("start", "start"), node("approve", "approval"), node("end", "end"),
+  ], [link("start", "approve"), link("approve", "end")]));
+  const options = { runId: randomUUID(), templateId: template.id, parentId: "parent", revision: 1, completionCallback: true as const };
+  const settings = { maxConcurrent: 1, commands: {} };
+  const initial = await engine.start(scope, paseo, options, settings);
+  assert.equal(initial.status, "running");
+  await check(() => engine.getRun(scope, initial.id), (run) => run?.nodes[1].status === "approval");
+  assert.equal(notifications.length, 0);
+  await engine.control(scope, paseo, initial.id, "approve", "approve");
+  await check(() => engine.getRun(scope, initial.id), (run) => run?.notifications.round === "sent");
+  assert.equal((await engine.start(scope, paseo, options, settings)).status, "completed");
+  assert.equal(notifications.length, 1);
+  assert.ok(notifications[0].includes(initial.id));
+});
+
+test("callback-only profiles enforce dedicated worker providers and host-managed jobs", async (t) => {
   const { scope } = await setup(t);
   const { CallbackGuard, validateCallbackTemplate } = await import("../server/callback-guard.ts");
   await mkdir(join(scope.cwd, ".paseo"));
@@ -488,7 +510,6 @@ test("callback-only profiles reject host MCP, unwrapped receivers, and unmanaged
   }) } }) as unknown as PaseoApi;
   await assert.rejects(guard.providerAllowed(available(false), "callback-codex"), /关闭 Paseo MCP/);
   assert.equal(await guard.providerAllowed(available(true), "callback-codex/gpt"), "codex");
-  await assert.rejects(guard.requireLive("parent", "callback-codex", profile.fingerprint), /受保护/);
   const template = { id: randomUUID(), revision: 1,
     graph: graph([node("open", "start"), node("work", "external"), node("finish", "end")],
       [link("open", "work"), link("work", "finish")]) };
@@ -496,5 +517,11 @@ test("callback-only profiles reject host MCP, unwrapped receivers, and unmanaged
   template.graph.nodes[1] = node("work", "command", { command: "check", evidence: ["outputs.txt"] });
   await assert.rejects(validateCallbackTemplate(scope, profile, template), /证据须写到受保护/);
   template.graph.nodes[1] = node("work", "command", { command: "check", evidence: ["build/outputs.txt"] });
+  await validateCallbackTemplate(scope, profile, template);
+  template.graph.nodes[1] = node("work", "agent");
+  await assert.rejects(validateCallbackTemplate(scope, profile, template), /指定独立的 provider/);
+  template.graph.nodes[1] = node("work", "agent", { provider: "callback-codex" });
+  await assert.rejects(validateCallbackTemplate(scope, profile, template), /指定模型/);
+  template.graph.nodes[1] = node("work", "agent", { provider: "callback-codex", model: "gpt" });
   await validateCallbackTemplate(scope, profile, template);
 });

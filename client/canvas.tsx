@@ -255,6 +255,8 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
         {["agent", "parent"].includes(node.kind) && <>
           <Field theme={theme} label="角色指令" multiline value={node.data.systemPrompt ?? ""}
             onChangeText={(systemPrompt) => update(node.id, (value) => ({ ...value, data: { ...value.data, systemPrompt } }))} />
+          <Field theme={theme} label="执行代理 Provider" value={node.data.provider ?? ""}
+            onChangeText={(provider) => update(node.id, (value) => ({ ...value, data: { ...value.data, provider: provider.trim() || undefined } }))} />
           <Field theme={theme} label="模型（可选）" value={node.data.model ?? ""}
             onChangeText={(model) => update(node.id, (value) => ({ ...value, data: { ...value.data, model: model || undefined } }))} />
           <Field theme={theme} label="推理强度（可选）" value={node.data.thinkingOptionId ?? ""}

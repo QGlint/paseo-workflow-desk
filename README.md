@@ -43,9 +43,11 @@ Create `.paseo/workflow-desk.json` at the primary Git checkout to opt the projec
 - `AGENTS.md` is optional. A managed definition can explicitly pin an `agentsCommit` for traceability. The plugin always records the project policy fingerprint.
 - Callbacks continue while the panel is closed. After plugin or daemon restart, opening a project chat or panel reattaches the batch monitor. A dispatch in flight at restart is marked for review to avoid waking the chat twice.
 
-## Require callbacks for managed jobs
+## Delegate a workflow and receive the result
 
-Set `callbackOnly` in the project profile to opt in to Linux process and filesystem isolation. Declare the workspace-relative directories that will contain work in progress. List only the provider state directories it needs to write under the operator's home.
+From a normal workspace chat, use `wf_project_templates` to list project templates and templates saved from the workbench, then dispatch one with `wf_start_template`. The tool registers the run and returns its ID. Workflow Desk advances the nodes and sends one outcome callback to the registered chat. Use the same `roundKey` for managed retries or the same `runId` for ordinary retries. The workbench shows progress, evidence and approvals while the chat waits.
+
+Set `callbackOnly` in the project profile to isolate model workers. Declare the directories that hold live work and the provider state directories the workers need under the operator's home.
 
 ```json
 {
@@ -59,9 +61,9 @@ Set `callbackOnly` in the project profile to opt in to Linux process and filesys
 }
 ```
 
-The daemon needs bubblewrap at `/usr/bin/bwrap`, Node.js at `/usr/bin/node`, and a password-protected TCP endpoint. On the exact provider profile used for the receiver, set `paseoTools.enabled: false` to close direct access to the daemon's host tools. Start a new receiver session after enabling the project profile. The guarded session has a private process view and temporary directory, and its view of the workspace is read-only with the declared live paths hidden. For Codex profiles the launch guard also turns off native shell tools. Keep separately configured provider tools and network services within the same trust boundary.
+The main chat keeps its normal provider, tools and workspace access. Select an explicit provider and model for each guarded Agent node. Use a provider profile that supports Paseo's launch wrapper and disables host tools with `paseoTools.enabled: false`. Model workers require bubblewrap at `/usr/bin/bwrap`, Node.js at `/usr/bin/node`, and a password-protected Paseo TCP endpoint. Each worker has a private process view and temporary directory, with a read-only workspace and the declared live paths hidden. The wrapper also disables the native Codex shell tool when that provider is selected. Keep other provider tools and network services within the same trust boundary.
 
-Start the command-only workflow or the project's managed acceptance template from the workbench and select the protected receiver. The host checks its live isolation before starting. Active progress and approvals stay on the workbench. On completion the executor publishes a concise summary in `.paseo/callback-results/` and sends one callback to the receiver. Guarded jobs use daemon-owned execution. Generic manually started external nodes and model nodes require a separate unconstrained workflow.
+Guarded workflows run jobs through host command profiles or the project's authorized acceptance stages. Agent nodes can review inputs and produce structured verdicts. Human workflow approvals happen on the board. Native provider permission prompts follow the configured provider mode. The plugin publishes a concise outcome in `.paseo/callback-results/` and sends the summary location to the main chat. The workbench can also start the same template with a selected callback recipient.
 
 ## Migration and development
 

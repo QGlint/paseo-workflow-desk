@@ -140,6 +140,7 @@ export const runSchema = z.object({
   workspaceId: id.optional(),
   acceptance: acceptanceSchema.optional(),
   callbackOnly: digest.optional(),
+  completionCallback: z.literal(true).optional(),
   provider: z.string(),
   modeId: z.string().optional(),
   thinkingOptionId: z.string().optional(),

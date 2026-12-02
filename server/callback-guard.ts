@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createPaseoClient, type PaseoApi } from "@getpaseo/client";
@@ -43,32 +43,17 @@ export async function requireCallbackHost(scope: WorkspaceScope) {
 }
 const guardProcess = `
 const { spawn } = require("node:child_process");
-const { readFileSync, readlinkSync, writeFileSync, renameSync } = require("node:fs");
-const [marker, sandbox, serialized, flavor, ...command] = process.argv.slice(1);
+const [sandbox, serialized, flavor, ...command] = process.argv.slice(1);
 if (!command.length) process.exit(64);
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("PASEO_")));
 if (flavor === "codex") command.splice(1, 0, "--disable", "shell_tool", "-c", "mcp_servers={}");
-const child = spawn(sandbox, [...JSON.parse(serialized), "--info-fd", "3", "--", ...command],
-  { env, stdio: ["inherit", "inherit", "inherit", "pipe"] });
-let info = "";
-child.stdio[3].setEncoding("utf8").on("data", (chunk) => { info += chunk; });
-child.stdio[3].on("end", () => {
-  try {
-    const { "child-pid": pid } = JSON.parse(info);
-    const contents = readFileSync("/proc/" + pid + "/stat", "utf8").split(") ").at(-1).split(" ");
-    const ns = (kind) => readlinkSync("/proc/" + pid + "/ns/" + kind);
-    const pending = marker + ".tmp";
-    writeFileSync(pending, JSON.stringify({ pid, start: contents[19], pidNs: ns("pid"), mountNs: ns("mnt") }), { mode: 0o600 });
-    renameSync(pending, marker);
-  } catch { /* the host requires a live attestation before it starts work */ }
-});
+const child = spawn(sandbox, [...JSON.parse(serialized), "--", ...command], { env, stdio: "inherit" });
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => child.kill(signal));
 child.on("error", (error) => { console.error(error.message); process.exit(1); });
 child.on("exit", (code, signal) => { process.exitCode = code ?? (signal === "SIGTERM" ? 143 : 1); });
 `;
 
 type Mode = NonNullable<ProjectProfile["callbackOnly"]>;
-type Guard = { stamp: string; profile: string; provider: string; wrap: PluginLaunchWrap };
 
 function overlap(left: string, right: string) {
   return inside(left, right, true) || inside(right, left, true);
@@ -100,8 +85,12 @@ export async function validateCallbackTemplate(scope: WorkspaceScope, profile: P
     if (!profile.reports || !protectedFile(profile.reports)) throw new Error("受管报告目录须在强制回调保护范围内。");
   }
   for (const node of template.graph.nodes) {
-    if (["agent", "parent", "proxy"].includes(node.kind) || (!acceptance && node.kind === "external")) {
-      throw new Error("强制回调流程只接受由 daemon 托管的作业和控制节点。");
+    if (!acceptance && node.kind === "external") throw new Error("强制回调的外部作业须由 daemon 托管，请使用受管模板或命令节点。");
+    if (["agent", "parent"].includes(node.kind) && !node.data.provider?.split("/")[0]) {
+      throw new Error(`执行代理 ${node.data.label} 须在模板中指定独立的 provider。`);
+    }
+    if (["agent", "parent"].includes(node.kind) && !node.data.model && !/^[^/]+\/.+$/.test(node.data.provider ?? "")) {
+      throw new Error(`执行代理 ${node.data.label} 须在模板中指定模型。`);
     }
     if (node.kind === "command" && (node.data.evidence ?? []).some((path) => !protectedFile(path))) {
       throw new Error("强制回调的命令证据须写到受保护的目录。");
@@ -110,13 +99,11 @@ export async function validateCallbackTemplate(scope: WorkspaceScope, profile: P
 }
 
 export class CallbackGuard {
-  private readonly launches = new Map<string, Guard>();
-
   async providerAllowed(paseo: PaseoApi, provider: string) {
     const id = provider.split("/")[0];
     const { config } = await paseo.config.get();
     if (config.mcp.injectIntoAgents && config.mcp.enabled !== false && config.providers[id]?.paseoTools?.enabled !== false) {
-      throw new Error(`强制回调要求为 provider ${id} 关闭 Paseo MCP 主机工具。请选择专用 provider 配置。`);
+      throw new Error(`执行代理的 provider ${id} 须关闭 Paseo MCP 主机工具。请选择专用 provider 配置。`);
     }
     const seen = new Set<string>();
     let base = id;
@@ -127,7 +114,7 @@ export class CallbackGuard {
     return base;
   }
 
-  async wrap(scope: WorkspaceScope, profile: ProjectProfile, provider: string, agentId: string, cwd: string, flavor: string, purpose: "interactive" | "history" = "interactive"): Promise<PluginLaunchWrap> {
+  async wrap(scope: WorkspaceScope, profile: ProjectProfile, flavor: string): Promise<PluginLaunchWrap> {
     if (process.platform !== "linux") throw new Error("强制回调需要 Linux 和 bubblewrap。");
     await Promise.all([stat(sandbox), stat(launcher)]);
     const mode = profile.callbackOnly!;
@@ -144,46 +131,13 @@ export class CallbackGuard {
     const masks = [...existing].filter((path) => path !== null).sort((a, b) => a.length - b.length)
       .filter((path, index, all) => !all.slice(0, index).some((root) => inside(root, path, true)));
     const state = await this.statePaths(mode, roots, masks);
-    const base = join(scope.directory, "callback-guard");
-    await mkdir(base, { recursive: true, mode: 0o700 });
-    const arena = join(base, "tmp");
     if (inside("/tmp", scope.cwd, true)) throw new Error("强制回调工作区须位于系统临时目录之外。");
-    await mkdir(arena, { recursive: true, mode: 0o700 });
     const args = ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--disable-userns", "--new-session", "--die-with-parent",
-      "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", arena, "/tmp",
+      "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
       ...state.flatMap((path) => ["--bind", path, path]),
       ...masks.filter((path) => !inside("/tmp", path, true)).flatMap((path) => ["--tmpfs", path]),
-      "--chdir", cwd];
-    const key = `${purpose}:${agentId}`;
-    const previous = this.launches.get(key);
-    const serialized = JSON.stringify(args);
-    if (previous?.profile === profile.fingerprint && previous.provider === provider && previous.wrap.at(-2) === serialized && previous.wrap.at(-1) === flavor) return previous.wrap;
-    const stamp = join(base, `${randomUUID()}.json`);
-    const wrap: PluginLaunchWrap = [launcher, "-e", guardProcess, "--", stamp, sandbox, serialized, flavor];
-    this.launches.set(key, { stamp, provider, profile: profile.fingerprint, wrap });
-    return wrap;
-  }
-
-  forget(agentId: string) {
-    this.launches.delete(`interactive:${agentId}`);
-    this.launches.delete(`history:${agentId}`);
-  }
-
-  async requireLive(agentId: string, provider: string, fingerprint: string) {
-    const launch = this.launches.get(`interactive:${agentId}`);
-    if (launch?.provider === provider && launch.profile === fingerprint) {
-      try {
-        const result = JSON.parse(await readFile(launch.stamp, "utf8"));
-        const proc = `/proc/${Number(result.pid)}`;
-        const fields = (await readFile(join(proc, "stat"), "utf8")).split(") ").at(-1)!.split(" ");
-        const [pidNs, mountNs, ownPid, ownMount] = await Promise.all([
-          readlink(join(proc, "ns/pid")), readlink(join(proc, "ns/mnt")), readlink("/proc/self/ns/pid"), readlink("/proc/self/ns/mnt"),
-        ]);
-        if (fields[19] === result.start && pidNs === result.pidNs && mountNs === result.mountNs
-          && pidNs !== ownPid && mountNs !== ownMount) return;
-      } catch { /* no verified guard */ }
-    }
-    throw new Error("回调会话尚未在受保护的运行环境中打开。请使用该项目的专用会话，再登记作业。");
+      "--chdir", scope.cwd];
+    return [launcher, "-e", guardProcess, "--", sandbox, JSON.stringify(args), flavor];
   }
 
   private async relatedCheckouts(cwd: string, root: string) {

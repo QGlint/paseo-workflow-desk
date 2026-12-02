@@ -43,6 +43,16 @@ export function isCodex(provider: string): boolean {
   return provider === "codex" || provider.startsWith("codex/");
 }
 
+function hasRoundCallback(run: Run) {
+  return Boolean(run.acceptance || run.callbackOnly || run.completionCallback);
+}
+
+export function nodeProvider(node: GraphNode, fallback: string) {
+  const configured = node.data.provider ?? fallback;
+  if (node.data.model) return `${configured.split("/")[0]}/${node.data.model}`;
+  return configured === fallback.split("/")[0] ? fallback : configured;
+}
+
 export class Workflows {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly ownedRuns = new Set<string>();
@@ -114,7 +124,7 @@ export class Workflows {
     }, jobId);
   }
 
-  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string | null; inputs?: string[]; callbackOnly?: Run["callbackOnly"] }, settings: ExecutionSettings, projectTemplate?: Template,
+  async start(scope: WorkspaceScope, paseo: PaseoApi, options: { runId: string; templateId: string; revision: number; parentId: string | null; inputs?: string[]; callbackOnly?: Run["callbackOnly"]; completionCallback?: true }, settings: ExecutionSettings, projectTemplate?: Template,
     frozen?: { context: NonNullable<Run["context"]>; acceptance: NonNullable<Run["acceptance"]> }) {
     const key = documentPath(scope, "runs", options.runId);
     const requestedInputs = [...new Set(options.inputs ?? [])];
@@ -122,6 +132,7 @@ export class Workflows {
       const existing = await this.getRun(scope, options.runId);
       if (existing) {
         if (existing.parentId !== options.parentId || existing.template.id !== options.templateId || existing.callbackOnly !== options.callbackOnly
+          || existing.completionCallback !== options.completionCallback
           || existing.template.revision !== options.revision || JSON.stringify(existing.requestedInputs) !== JSON.stringify(requestedInputs)) throw new Error("运行请求 ID 已绑定到另一份请求。");
         return existing;
       }
@@ -141,18 +152,21 @@ export class Workflows {
       if (inputs.length > 32) throw new Error("一轮最多可冻结 32 个输入文件。");
       const context = frozen?.context ?? await freeze(scope.cwd, { ...template.graph, inputs });
       const agent = options.parentId ? (await paseo.agents.ref(options.parentId).refresh())?.agent : null;
-      if (options.callbackOnly && (!agent || agent.workspaceId !== scope.id || agent.archivedAt)) {
-        throw new Error("强制回调需要当前工作区的受保护接收会话。");
+      if ((options.callbackOnly || options.completionCallback) && (!agent || agent.workspaceId !== scope.id || agent.archivedAt)) {
+        throw new Error("回调需要当前工作区的有效接收会话。");
       }
-      if (!frozen && !options.callbackOnly && (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider))) {
+      if (!frozen && !options.callbackOnly && !options.completionCallback && (!agent || agent.workspaceId !== scope.id || agent.archivedAt || !isCodex(agent.provider))) {
         throw new Error("请选择当前工作区的 Codex 父 Agent。");
       }
       const provider = agent?.provider.includes("/") ? agent.provider : agent?.model ? `${agent.provider}/${agent.model}` : null;
-      if (!frozen && !options.callbackOnly && !provider) throw new Error("父 Agent 尚无已知模型。请先在原生会话中选定模型。");
+      if (!frozen && !options.callbackOnly && !options.completionCallback && !provider) throw new Error("父 Agent 尚无已知模型。请先在原生会话中选定模型。");
+      if (template.graph.nodes.some((node) => isAgent(node) && !/^[^/]+\/.+$/.test(nodeProvider(node, provider ?? "")))) {
+        throw new Error("请为执行代理指定 provider 和模型，或使用主会话已选定的模型。");
+      }
       const timestamp = new Date().toISOString();
       const newRun: Run = {
         id: options.runId, parentId: options.parentId, workspaceId: scope.id, acceptance: frozen?.acceptance, callbackOnly: options.callbackOnly,
-        provider: provider ?? "", modeId: agent?.currentModeId ?? undefined,
+        completionCallback: options.completionCallback, provider: provider ?? "", modeId: agent?.currentModeId ?? undefined,
         thinkingOptionId: agent?.thinkingOptionId ?? undefined, template, status: "running", createdAt: timestamp, updatedAt: timestamp,
         context, requestedInputs, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
         nodes: executionGraph(template.graph).nodes.map((node) => ({ id: node.id, status: "pending", attempts: [], evidence: [] })),
@@ -292,10 +306,10 @@ export class Workflows {
       const run = await this.getRun(scope, id);
       if (!run) return;
       if (!["running", "paused", "review", "canceling"].includes(run.status)) {
-        if ((run.acceptance || run.callbackOnly) && run.notifications.round === "sending") {
+        if (hasRoundCallback(run) && run.notifications.round === "sending") {
           run.notifications.round = "review";
           await this.putRun(scope, run);
-        } else if ((run.acceptance || run.callbackOnly) && ["completed", "failed", "canceled"].includes(run.status)) {
+        } else if (hasRoundCallback(run) && ["completed", "failed", "canceled"].includes(run.status)) {
           await this.notifyRound(scope, paseo, run);
         }
         return;
@@ -334,15 +348,15 @@ export class Workflows {
       id === turnId && item.type === "assistant_message" ? [item.text] : []).at(-1) ?? "";
   }
 
-  async resolveAttempt(scope: WorkspaceScope, input: { id: string; workspaceId: string | null; provider: string; metadata: Readonly<Record<string, unknown>> }) {
+  async resolveAttempt(scope: WorkspaceScope, input: { id: string; workspaceId: string | null; metadata: Readonly<Record<string, unknown>> }, includeSettled = false) {
     if (input.workspaceId !== scope.id) return null;
     const identity = nodeIdentity.safeParse(input.metadata[nodeMetadataKey]);
     if (!identity.success || identity.data.workspaceId !== scope.id) return null;
     const run = await this.getRun(scope, identity.data.runId);
     const state = run?.nodes.find((node) => node.id === identity.data.nodeId);
-    const attempt = state?.attempts.at(-1);
+    const attempt = includeSettled ? state?.attempts.find(({ number }) => number === identity.data.attempt) : state?.attempts.at(-1);
     const node = run?.template.graph.nodes.find((value) => value.id === identity.data.nodeId);
-    if (!run || !state || !attempt || !node || !waitingStatuses.has(state.status)
+    if (!run || !state || !attempt || !node || (!includeSettled && !waitingStatuses.has(state.status))
       || attempt.number !== identity.data.attempt || attempt.agentId !== input.id) return null;
     return { run, state, attempt, node };
   }
@@ -468,7 +482,7 @@ export class Workflows {
   }
 
   private async notifyRound(scope: WorkspaceScope, paseo: PaseoApi, run: Run) {
-    if ((!run.acceptance && !run.callbackOnly) || run.notifications.round) return;
+    if (!hasRoundCallback(run) || run.notifications.round) return;
     const work = (await this.jobs.list(scope)).filter((job) => job.runId === run.id);
     const report = documentPath(scope, "summaries", run.id);
     const jobs = work.map(({ id, nodeId, status, receipt, directory }) => ({ id, nodeId, status, receipt, directory }));
@@ -478,11 +492,12 @@ export class Workflows {
     await this.putRun(scope, run);
     try {
       if (run.parentId) {
-        const passed = work.filter((job) => job.status === "completed").length;
-        const failures = work.filter((job) => job.status === "failed" || job.status === "timed_out").length;
+        const executed = run.nodes.filter(({ attempts }) => attempts.length);
+        const passed = executed.filter(({ status }) => status === "passed").length;
+        const failures = executed.filter(({ status }) => status === "failed").length;
         const policy = run.acceptance?.policy.agentsCommit ? `AGENTS.md ${run.acceptance.policy.agentsCommit}`
           : run.acceptance ? `策略 ${run.acceptance.policy.fingerprint}` : "Workflow Desk";
-        const unknown = work.filter((job) => job.status === "review").length;
+        const unknown = executed.filter(({ status }) => status === "review").length;
         const published = run.callbackOnly ? await publishCallbackSummary(scope, run.id, {
           runId: run.id, roundKey: run.acceptance?.key, policy: run.acceptance?.policy, revision: run.context?.revision, status: run.status,
           nodes: run.nodes.map(({ id, status, issue, output }) => ({ id, status, issue, summary: output })),
@@ -510,20 +525,21 @@ export class Workflows {
     await this.putRun(scope, run);
     try {
       if (attempt.agentId) {
+        if (run.acceptance) await verifyCandidate(scope, run);
         const context = run.context;
         const handoff = context
           ? `Frozen revision: ${context.revision ?? "none"}; input fingerprint: ${context.inputFingerprint}.`
           : "";
-        const configured = node.data.provider ?? run.provider;
-        const provider = node.data.model ? `${configured.split("/")[0]}/${node.data.model}` : configured;
+        const provider = nodeProvider(node, run.provider);
         await paseo.workspaces.ref(scope.id).agents.create({
           idempotencyKey: `${run.id}/${node.id}/${attempt.number}`,
           agentId: attempt.agentId, parent: run.parentId ?? undefined, background: false,
-          config: { provider, modeId: isCodex(provider) ? run.modeId : undefined,
+          config: { provider, modeId: !run.callbackOnly && isCodex(provider) ? run.modeId : undefined,
             thinkingOptionId: node.data.thinkingOptionId ?? (provider === run.provider ? run.thinkingOptionId : undefined) },
           title: `${graph.name} · ${node.data.label}`.slice(0, 160),
           prompt: nodePrompt(graph, node, states, handoff),
-          outputSchema, labels: { "workflow-desk-run": run.id },
+          outputSchema: run.callbackOnly || run.completionCallback ? undefined : outputSchema,
+          labels: { "workflow-desk-run": run.id },
           metadata: { [nodeMetadataKey]: { workspaceId: scope.id, runId: run.id, nodeId: node.id, attempt: attempt.number } },
         });
       } else if (run.acceptance) {
@@ -618,13 +634,13 @@ export class Workflows {
     if (run.status === "canceling") {
       if (!run.nodes.some((node) => waitingStatuses.has(node.status) || node.status === "review")) run.status = "canceled";
       await this.putRun(scope, run);
-      if (run.status === "canceled" && (run.acceptance || run.callbackOnly)) await this.notifyRound(scope, paseo, run);
+      if (run.status === "canceled" && hasRoundCallback(run)) await this.notifyRound(scope, paseo, run);
       return;
     }
     if (run.nodes.some((node) => node.status === "review")) run.status = "review";
     if (run.status === "review" && !this.stopping) {
-      if (run.callbackOnly && !run.nodes.some((node) => waitingStatuses.has(node.status))) await this.notifyRound(scope, paseo, run);
-      else if (!run.acceptance && !run.callbackOnly) await this.notifyReviewJoins(scope, paseo, run, graph, states);
+      if ((run.callbackOnly || run.completionCallback) && !run.nodes.some((node) => waitingStatuses.has(node.status))) await this.notifyRound(scope, paseo, run);
+      else if (!hasRoundCallback(run)) await this.notifyReviewJoins(scope, paseo, run, graph, states);
     }
     if (this.stopping || run.status !== "running") {
       await this.putRun(scope, run);
@@ -646,7 +662,7 @@ export class Workflows {
       const eligible = incoming.filter((edge, index) => takesEdge(edge, sources[index]));
       if (node.kind === "join" && sources.some((source) => source.status !== "skipped")) {
         this.setJoin(state, sources, eligible.length, incoming.length);
-        if (node.data.notify && !run.acceptance && !run.callbackOnly) await this.notifyGate(scope, paseo, run, state, sources);
+        if (node.data.notify && !hasRoundCallback(run)) await this.notifyGate(scope, paseo, run, state, sources);
       } else if (incoming.length && !eligible.length) state.status = "skipped";
       else if (node.kind === "approval" || node.kind === "pause") state.status = "approval";
       else if (!["command", "external"].includes(node.kind) && !isAgent(node)) state.status = "passed";
@@ -659,6 +675,6 @@ export class Workflows {
     const terminal = run.status === "running" && this.terminalStatus(run, graph, states);
     if (terminal) run.status = terminal;
     await this.putRun(scope, run);
-    if ((run.acceptance || run.callbackOnly) && (run.status === "completed" || run.status === "failed")) await this.notifyRound(scope, paseo, run);
+    if (hasRoundCallback(run) && (run.status === "completed" || run.status === "failed")) await this.notifyRound(scope, paseo, run);
   }
 }

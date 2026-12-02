@@ -12,13 +12,14 @@ import { effectiveReceipt, projectJob } from "./shared/receipt-outcome.ts";
 import { listRounds, reserveRound } from "./server/acceptance.ts";
 import { CallbackGuard, requireCallbackHost, validateCallbackTemplate } from "./server/callback-guard.ts";
 import { evidencePath } from "./server/context.ts";
+import { isAgent } from "./server/graph.ts";
 import { Jobs } from "./server/jobs.ts";
 import { WorkspaceKnowledge } from "./server/knowledge.ts";
 import { importLegacyWorkspace } from "./server/migration.ts";
 import { batchRequest, ProjectBatches } from "./server/project-batches.ts";
 import { projectProfile, type ProjectProfile } from "./server/projects.ts";
 import { scopeForDirectory, workspaceScope, type WorkspaceScope } from "./server/storage.ts";
-import { isCodex, Workflows } from "./server/workflow.ts";
+import { nodeProvider, Workflows } from "./server/workflow.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
@@ -86,9 +87,14 @@ export default function contribute(server: PluginServerContext) {
   async function requireProject(agent: PluginHookAgent, paseo: PaseoApi) {
     const project = await projectForAgent(agent, paseo);
     if (!project) throw new Error("当前项目未启用 Workflow Desk 会话工具。");
-    if (project.profile.callbackOnly) throw new Error("此项目由执行器结算并回调，请从工作流台发起或审批。");
-    batches.observe(project.scope, paseo);
+    if (!project.profile.callbackOnly) batches.observe(project.scope, paseo);
     return project;
+  }
+
+  async function dispatchContext(agent: PluginHookAgent, paseo: PaseoApi) {
+    if (!agent.workspaceId || agent.metadata[nodeMetadataKey] !== undefined) throw new Error("请在工作区主会话中使用流程派发工具。");
+    const scope = await workspaceScope(paseo, agent.workspaceId);
+    return { scope, profile: await projectProfile(scope.cwd) };
   }
 
   const runRequest = startRun.input.omit({ workspaceId: true, parentId: true }).extend({ runId: z.string().uuid().optional() });
@@ -102,22 +108,27 @@ export default function contribute(server: PluginServerContext) {
     return profile?.acceptance ? listRounds(scope, profile) : [];
   }
 
-  async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string | null }) {
+  async function startInWorkspace(scope: WorkspaceScope, paseo: PaseoApi, options: z.infer<typeof runRequest> & { parentId: string | null; completionCallback?: true }) {
     const config = await settings.read();
     if (config.status !== "ready") throw new Error(config.error);
     const { profile, issue } = await readProject(scope.cwd);
     if (issue) throw new Error(issue);
     const template = profile?.templates.find(({ id }) => id === options.templateId);
     if (profile?.callbackOnly) {
-      await requireCallbackHost(scope);
       const selected = template ?? (await workflows.listTemplates(scope)).find(({ id }) => id === options.templateId);
       if (!selected || selected.revision !== options.revision) throw new Error("模板版本已经变化。");
       if (!options.parentId) throw new Error("强制回调须选定接收会话。");
       const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
-      if (!agent || agent.archivedAt || agent.workspaceId !== scope.id) throw new Error("请选择当前工作区的回调会话。");
-      await callbackGuard.providerAllowed(paseo, agent.provider);
-      await callbackGuard.requireLive(agent.id, agent.provider, profile.fingerprint);
+      if (!agent || agent.archivedAt || agent.workspaceId !== scope.id || agent.metadata?.[nodeMetadataKey]) {
+        throw new Error("请选择当前工作区的主会话接收回调。");
+      }
       await validateCallbackTemplate(scope, profile, selected);
+      const workers = selected.graph.nodes.filter(isAgent);
+      if (workers.length) {
+        await requireCallbackHost(scope);
+        await Promise.all([...new Set(workers.map((node) => nodeProvider(node, "")))].map((provider) =>
+          callbackGuard.providerAllowed(paseo, provider)));
+      }
     }
     if (profile && template && profile.acceptance?.templateId === template.id) {
       if (options.revision !== template.revision) throw new Error("受管模板版本已经变化。");
@@ -145,30 +156,30 @@ export default function contribute(server: PluginServerContext) {
     return workflows.start(scope, paseo, { ...options, runId: options.runId ?? randomUUID(), callbackOnly: profile?.callbackOnly ? profile.fingerprint : undefined }, config.values, template);
   }
 
-  const projectTools = [
+  const dispatchTools = [
     defineAgentTool({
       name: "wf_project_templates",
-      description: "List the current project's versioned Workflow Desk templates without opening the workbench.",
+      description: "List the current project's and workspace's versioned Workflow Desk templates without opening the workbench.",
       input: z.object({}),
       execute: async (_input, { agent, paseo }) => {
-        const { profile } = await requireProject(agent, paseo);
-        return { structuredContent: { project: profile.name, templates: profile.templates.map(({ id, revision, graph }) => ({
+        const { scope, profile } = await dispatchContext(agent, paseo);
+        const templates = [...(profile?.templates ?? []), ...(await workflows.listTemplates(scope))];
+        return { structuredContent: { project: profile?.name, templates: templates.map(({ id, revision, graph }) => ({
           id, revision, name: graph.name, stages: graph.nodes.map(({ data }) => data.label),
-          managed: id === profile.acceptance?.templateId, requiresArtifact: id === profile.acceptance?.templateId && profile.acceptance.requiresArtifact,
+          managed: id === profile?.acceptance?.templateId, requiresArtifact: id === profile?.acceptance?.templateId && profile.acceptance.requiresArtifact,
+          requiresApproval: graph.nodes.some(({ kind }) => kind === "approval" || kind === "pause"),
         })) } };
       },
     }),
     defineAgentTool({
       name: "wf_start_template",
-      description: "Start a requested project template. For a managed template, supply the stable design roundKey and the declared artifact. Keep roundKey unchanged on retry.",
+      description: "Dispatch the entire requested project template and return immediately. Workflow Desk advances its nodes and sends one outcome callback to this chat. Supply the stable roundKey and declared artifact for managed templates, or reuse the same runId on retry for other templates.",
       input: runRequest,
       execute: async (input, { agent, paseo }) => {
-        const { scope, profile } = await requireProject(agent, paseo);
-        if (agent.metadata[nodeMetadataKey] || !profile.templates.some(({ id }) => id === input.templateId)) {
-          throw new Error("当前会话没有可启动的项目模板。");
-        }
-        const run = await startInWorkspace(scope, paseo, { ...input, parentId: agent.id });
-        return { structuredContent: { id: run.id, name: run.template.graph.name, status: run.status } };
+        const { scope } = await dispatchContext(agent, paseo);
+        const run = await startInWorkspace(scope, paseo, { ...input, parentId: agent.id, completionCallback: true });
+        return { structuredContent: { id: run.id, name: run.template.graph.name, status: run.status,
+          callbackRecipient: run.parentId, callbackStatus: run.notifications.round ?? "pending" } };
       },
     }),
     defineAgentTool({
@@ -176,11 +187,13 @@ export default function contribute(server: PluginServerContext) {
       description: "Inspect a workflow that belongs to this chat, including pending approvals, evidence and external receipt destinations.",
       input: z.object({ runId: z.string().uuid() }),
       execute: async ({ runId }, { agent, paseo }) => {
-        const { scope, profile } = await requireProject(agent, paseo);
+        const { scope, profile } = await dispatchContext(agent, paseo);
         const round = (await relatedRounds(scope, profile)).find((record) => record.id === runId);
         const target = round ? roundScope(round) : scope;
         const run = await workflows.getRun(target, runId);
-        if (!run || (!round && run.parentId !== agent.id)) throw new Error("当前会话没有这个运行。");
+        if (!run || ((!round || run.callbackOnly) && run.parentId !== agent.id)) throw new Error("当前会话没有这个运行。");
+        if (run.callbackOnly) return { structuredContent: { id: run.id, status: run.status, roundKey: run.acceptance?.key,
+          callbackRecipient: run.parentId, callbackStatus: run.notifications.round ?? "pending" } };
         const work = await jobs.list(target);
         return { structuredContent: {
           id: run.id, status: run.status, context: run.context, roundKey: run.acceptance?.key,
@@ -198,15 +211,18 @@ export default function contribute(server: PluginServerContext) {
         } };
       },
     }),
+  ];
+  const projectTools = [
+    ...dispatchTools,
     defineAgentTool({
       name: "wf_run_approval",
       description: "Record an explicit human approval or rejection for a node in this chat's workflow. Never infer a decision.",
       input: z.object({ runId: z.string().uuid(), nodeId: z.string().min(1).max(160), action: z.enum(["approve", "reject"]) }),
       execute: async ({ runId, nodeId, action }, { agent, paseo }) => {
-        const { scope } = await requireProject(agent, paseo);
+        const { scope, profile } = await requireProject(agent, paseo);
         const current = await workflows.getRun(scope, runId);
         if (!current || current.parentId !== agent.id) throw new Error("当前会话没有这个运行。");
-        if (current.acceptance) throw new Error("此审批需要用户在工作流台的画板上直接确认。");
+        if (profile.callbackOnly || current.acceptance || current.callbackOnly) throw new Error("此审批需要用户在工作流台的画板上直接确认。");
         const run = await workflows.control(scope, paseo, runId, action, nodeId);
         return { structuredContent: { id: run.id, status: run.status } };
       },
@@ -217,7 +233,7 @@ export default function contribute(server: PluginServerContext) {
       input: batchToolInput,
       execute: async (input, { agent, paseo }) => {
         const { scope, profile } = await requireProject(agent, paseo);
-        if (!profile.reports || agent.metadata[nodeMetadataKey]) throw new Error("当前项目会话未启用作业轮次。");
+        if (profile.callbackOnly || !profile.reports || agent.metadata[nodeMetadataKey]) throw new Error("当前项目会话未启用独立作业轮次。");
         if (profile.acceptance) {
           if (input.configuration !== undefined || input.members !== undefined) throw new Error("受管模式的配置与成员由项目模板固定。");
           const template = profile.templates.find(({ id }) => id === profile.acceptance?.templateId)!;
@@ -246,58 +262,69 @@ export default function contribute(server: PluginServerContext) {
 
   const hooks = [
     server.addHook("agent.create.before", async ({ request }, { paseo }) => {
-      if (!request.workspaceId) return;
-      const scope = await workspaceScope(paseo, request.workspaceId);
-      const profile = await projectProfile(scope.cwd);
-      if (!profile?.callbackOnly) return;
-      await requireCallbackHost(scope);
-      await callbackGuard.providerAllowed(paseo, request.config.provider);
-      return { ...request, config: { ...request.config, mcpServers: {}, toolPolicy: undefined } };
-    }),
-    server.addHook("terminal.create.before", async ({ request }, { paseo }) => {
-      if (request.source !== "agent") return;
-      const scope = await workspaceScope(paseo, request.workspaceId);
-      if ((await projectProfile(scope.cwd))?.callbackOnly) throw new Error("强制回调项目的 Agent 不可开启宿主终端。");
+      const metadata = request.metadata?.[nodeMetadataKey];
+      if (metadata === undefined) return;
+      const identity = nodeIdentity.parse(metadata);
+      if (request.workspaceId !== identity.workspaceId) throw new Error("执行代理的工作区与派发记录不匹配。");
+      const scope = await workspaceScope(paseo, identity.workspaceId);
+      if ((await workflows.getRun(scope, identity.runId))?.callbackOnly) {
+        return { ...request, config: { ...request.config, mcpServers: {}, toolPolicy: undefined } };
+      }
     }),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-      if (!request.workspaceId) return;
+      const identity = request.metadata[nodeMetadataKey];
+      if (!request.workspaceId) {
+        if (identity !== undefined) throw new Error("执行代理缺少工作区。");
+        return;
+      }
+      if (identity === undefined && request.purpose === "history") return;
       const scope = await workspaceScope(paseo, request.workspaceId);
-      const profile = await projectProfile(scope.cwd);
-      const guarded = profile && { scope, profile };
-      const active = (await workflows.listRuns(scope)).find((run) => run.callbackOnly && !run.notifications.round
-        && ["running", "paused", "review", "canceling"].includes(run.status));
-      if (active && (!profile?.callbackOnly || profile.fingerprint !== active.callbackOnly)) {
-        throw new Error("运行中的强制回调流程仍持有原隔离策略。");
+      if (identity === undefined) {
+        const { profile } = await readProject(scope.cwd);
+        if (!profile) {
+          if (!(await workflows.listTemplates(scope)).length) return;
+          return { ...request, tools: [...request.tools, ...dispatchTools], appendSystemPrompt: [
+            ...(request.appendSystemPrompt ?? []),
+            "Start workspace workflows only on user request. Use wf_project_templates and wf_start_template to delegate, report the run ID, and wait for the outcome callback.",
+          ] };
+        }
+        let prompt: string;
+        if (profile.callbackOnly) {
+          void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
+          prompt = "When the user requests a project workflow, use wf_project_templates and wf_start_template to delegate the complete run. End your turn after reporting the run ID. Workflow Desk owns subsequent dispatch and sends the outcome to the registered chat.";
+        } else {
+          batches.observe(scope, paseo);
+          prompt = profile.acceptance
+            ? "Start managed acceptance only on user request. Supply the stable round ID and declared artifact. Workflow Desk owns scheduled stages, the board owns human approvals, and the registered chat receives the final summary."
+            : "Start workflows only on user request. For a complete template run use wf_start_template, report the run ID and wait for its outcome. Register standalone jobs together with wf_batch_create before launching them.";
+        }
+        return { ...request, env: { ...request.env, WORKFLOW_DESK_PROJECT_ROOT: profile.root },
+          tools: [...request.tools, ...(profile.callbackOnly ? dispatchTools : projectTools)], appendSystemPrompt: [
+            ...(request.appendSystemPrompt ?? []),
+            `Workflow Desk project policy, version fingerprint ${profile.fingerprint}.\n${profile.instructions}`, prompt,
+          ] };
       }
-      if (guarded?.profile.callbackOnly) {
-        await requireCallbackHost(scope);
-        const flavor = await callbackGuard.providerAllowed(paseo, request.provider);
-        const wrap = await callbackGuard.wrap(guarded.scope, guarded.profile, request.provider, request.agentId, request.cwd, flavor, request.purpose);
-        return { ...request, wrap, tools: [], mcpServers: {}, appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
-          "This session receives Workflow Desk callbacks. The executor owns the active job and the board shows progress. Use the delivered terminal summary.",
-        ] };
-      }
-      if (request.purpose === "history") return;
-      if (!request.metadata[nodeMetadataKey]) {
-        const project = guarded;
-        if (!project) return;
-        batches.observe(project.scope, paseo);
-        return { ...request, env: { ...request.env, WORKFLOW_DESK_PROJECT_ROOT: project.profile.root },
-          tools: [...request.tools, ...projectTools], appendSystemPrompt: [
-          ...(request.appendSystemPrompt ?? []),
-          `Workflow Desk project policy, version fingerprint ${project.profile.fingerprint}.
-${project.profile.instructions}`,
-          project.profile.acceptance
-            ? "Start a managed acceptance only on user request. wf_batch_create and wf_start_template share the same design roundKey. Supply the explicit round ID and artifact. The host owns scheduled jobs and the board owns human approvals. Read the final summary once."
-            : "Register long jobs together with wf_batch_create before launching them. Read the single completion summary once. Start the workflow only on user request.",
-        ] };
-      }
-      const nodeScope = scopeForDirectory(request.workspaceId, await realpath(request.cwd));
-      const context = await workflows.resolveAttempt(nodeScope, { ...request, id: request.agentId });
-      if (!context) return;
+      const context = await workflows.resolveAttempt(scope, { ...request, id: request.agentId }, true);
+      if (!context || await realpath(request.cwd) !== scope.cwd) throw new Error("执行代理与已登记的节点尝试不匹配。");
       const role = context.node.data.systemPrompt?.trim();
       const instructions = context.run.template.graph.instructions?.trim();
+      if (context.run.callbackOnly) {
+        const profile = await projectProfile(scope.cwd);
+        if (!profile?.callbackOnly || profile.fingerprint !== context.run.callbackOnly) {
+          throw new Error("执行代理须使用派发时固定的隔离策略。");
+        }
+        await requireCallbackHost(scope);
+        const flavor = await callbackGuard.providerAllowed(paseo, request.provider);
+        const wrap = await callbackGuard.wrap(scope, profile, flavor);
+        return { ...request, wrap, tools: [], mcpServers: {}, appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          "Workflow Desk owns dispatch and progress. Complete only the assigned workflow node and return its result. Use the provided upstream summaries and the read-only workspace.",
+          ...(instructions ? [instructions] : []),
+          ...(role ? [role] : []),
+        ] };
+      }
+      if (request.purpose === "history" || !["dispatching", "running"].includes(context.state.status)
+        || context.state.attempts.at(-1)?.number !== context.attempt.number) return;
       return { ...request, appendSystemPrompt: [
         ...(request.appendSystemPrompt ?? []),
         "Workflow Desk records task and gate outcomes from structured responses. Report only verified conclusions and reference evidence by its exact workspace-relative path. Keep command output and full reports in files. Managed job completion is delivered by event, so do not poll logs.",
@@ -307,7 +334,6 @@ ${project.profile.instructions}`,
       ],
         tools: [...request.tools, recallTool, captureTool] };
     }),
-    server.addHook("agent.archive.after", async ({ agent }) => { callbackGuard.forget(agent.id); }),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
       const identity = nodeIdentity.safeParse(agent.metadata[nodeMetadataKey]);
       if (!identity.success || identity.data.workspaceId !== agent.workspaceId) return;
