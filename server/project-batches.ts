@@ -4,7 +4,7 @@ import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
-import { receiptSchema, runSchema } from "../shared/contracts.ts";
+import { batchMemberResultSchema, receiptSchema, runSchema, type BatchView } from "../shared/contracts.ts";
 import { evidencePath, freeze } from "./context.ts";
 import { inside } from "./projects.ts";
 import { documentPath, listDocuments, readDocument, saveDocument, type WorkspaceScope } from "./storage.ts";
@@ -25,6 +25,7 @@ const batchSchema = batchRequest.extend({
   members: z.array(z.object({ name: label, directory: z.string(), receiptFile: z.string() })),
   status: z.enum(["waiting", "sending", "sent", "review"]),
   firstError: z.string().optional(),
+  progress: z.array(batchMemberResultSchema).optional(),
   summaryFile: z.string(),
   createdAt: z.string(),
 });
@@ -37,6 +38,7 @@ const reviewSchema = z.object({
   unknown: z.number().int(),
   firstFailure: z.string().nullable(),
 });
+const reportSchema = reviewSchema.extend({ jobs: z.array(batchMemberResultSchema).optional() });
 
 export class ProjectBatches {
   private readonly active = new Map<string, { scope: WorkspaceScope; paseo: PaseoApi }>();
@@ -44,6 +46,30 @@ export class ProjectBatches {
   private readonly queue = new Map<string, Promise<unknown>>();
   private stopped = false;
   private scanning = false;
+  private readonly changed: (id: string) => void;
+
+  constructor(changed: (id: string) => void = () => {}) { this.changed = changed; }
+
+  private async put(scope: WorkspaceScope, batch: Batch) {
+    await saveDocument(documentPath(scope, "project-batches", batch.batchId), batch);
+    this.changed(scope.id);
+  }
+
+  async list(scope: WorkspaceScope): Promise<BatchView[]> {
+    const batches = await listDocuments(join(scope.directory, "project-batches"), batchSchema);
+    return Promise.all(batches.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(async (batch) => {
+      const { batchId, recipient, label, status, createdAt, firstError } = batch;
+      const summaryFile = status === "waiting" ? undefined : batch.summaryFile;
+      let progress = batch.progress;
+      if (!progress && summaryFile && inside(scope.cwd, summaryFile)) {
+        const summary = await realpath(summaryFile).then((path) => path === summaryFile ? readDocument(path, reportSchema) : null).catch(() => null);
+        if (summary?.batchId === batchId) progress = summary.jobs;
+      }
+      const results = new Map(progress?.map((result) => [result.name, result]));
+      return { batchId, recipient, label, status, createdAt, firstError, summaryFile,
+        members: batch.members.map(({ name }) => ({ name, result: results.get(name) })) };
+    }));
+  }
 
   async create(scope: WorkspaceScope, recipient: string, policy: string, reports: string, input: BatchRequest) {
     const path = documentPath(scope, "project-batches", input.batchId);
@@ -90,7 +116,7 @@ export class ProjectBatches {
         createdAt: new Date().toISOString(),
       };
       await saveDocument(join(directory, "paseo-batch.json"), batch);
-      await saveDocument(path, batch);
+      await this.put(scope, batch);
       return batch;
     });
   }
@@ -139,7 +165,7 @@ export class ProjectBatches {
         const batch = await readDocument(path, batchSchema);
         if (!batch || batch.status === "sent" || batch.status === "review") return;
         if (batch.status === "sending") {
-          await saveDocument(path, { ...batch, status: "review", firstError: "上次通知结果待人工核对。" });
+          await this.put(scope, { ...batch, status: "review", firstError: "上次通知结果待人工核对。" });
           return;
         }
         let receipts;
@@ -161,11 +187,17 @@ export class ProjectBatches {
           }));
         } catch (error) {
           const firstError = String(error).slice(0, 4000);
-          if (batch.firstError !== firstError) await saveDocument(path, { ...batch, firstError });
+          if (batch.firstError !== firstError) await this.put(scope, { ...batch, firstError });
           return;
         }
-        if (receipts.some((receipt) => receipt === null)) return;
         const jobs = receipts.filter((receipt) => receipt !== null);
+        const progress = jobs.map((job) => batchMemberResultSchema.parse({ ...job, summary: job.summary.slice(0, 1000) }));
+        if (jobs.length !== receipts.length) {
+          if (batch.firstError || JSON.stringify(batch.progress ?? []) !== JSON.stringify(progress)) {
+            await this.put(scope, { ...batch, progress, firstError: undefined });
+          }
+          return;
+        }
         const failedJobs = jobs.filter((job) => job.status === "failed");
         const passed = jobs.filter((job) => job.status === "completed").length;
         const failed = failedJobs.length;
@@ -177,8 +209,8 @@ export class ProjectBatches {
           passed, failed, unknown, firstFailure, jobs };
         await saveDocument(batch.summaryFile, summary);
         if (this.stopped) return;
-        const dispatch: Batch = { ...batch, firstError: undefined, status: "sending" };
-        await saveDocument(path, dispatch);
+        const dispatch: Batch = { ...batch, progress, firstError: undefined, status: "sending" };
+        await this.put(scope, dispatch);
         try {
           const handle = paseo.agents.ref(batch.recipient);
           const target = (await handle.refresh())?.agent;
@@ -186,10 +218,10 @@ export class ProjectBatches {
           await handle.send(`项目策略 ${batch.policy.slice(0, 12)} · 提交 ${batch.context.revision ?? "未版本化"}\n轮次 ${batchId} · 通过 ${passed} · 失败 ${failed} · 待核对 ${unknown}\n${batch.summaryFile}`,
             { messageId: `workflow-desk:batch:${batchId}`, sourceAgentId: batch.recipient, activeTurnBehavior: "queue" });
         } catch (error) {
-          await saveDocument(path, { ...batch, status: "review", firstError: String(error).slice(0, 4000) });
+          await this.put(scope, { ...dispatch, status: "review", firstError: String(error).slice(0, 4000) });
           return;
         }
-        await saveDocument(path, { ...dispatch, status: "sent" });
+        await this.put(scope, { ...dispatch, status: "sent" });
       });
     }));
     return pending.length > 0;

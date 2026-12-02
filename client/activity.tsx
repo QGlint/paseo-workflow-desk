@@ -1,5 +1,5 @@
 import { useAgent, useAgents, usePaseo, useWorkspace, type AgentRef, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import type { Graph, RunNode } from "../shared/contracts.ts";
 import { GraphCanvas, type CardDetail } from "./canvas.tsx";
@@ -103,9 +103,10 @@ function ObserveAgent({ agent, report }: { agent: AgentRef; report: (id: string,
   return null;
 }
 
-export function ActivityBoard({ theme, hostId, workspaceId, preferredAgent, navigation, onRoot }: {
+export function ActivityBoard({ theme, hostId, workspaceId, preferredAgent, navigation, onRoot, renderFlows }: {
   theme: Theme; hostId: string; workspaceId: string; preferredAgent?: string;
   navigation?: PluginWorkspacePanelProps["navigation"]; onRoot: (id: string) => void;
+  renderFlows: (agentId: string, workspaceId: string) => ReactNode;
 }) {
   const roots = useAgents({ hosts: [hostId], where: (agent) =>
     agent.workspaceId === workspaceId && !agent.background && !agent.parentAgentId, orderBy: ["lastActivityAt", "desc"] });
@@ -202,6 +203,7 @@ export function ActivityBoard({ theme, hostId, workspaceId, preferredAgent, navi
     </Row>}
     {!root ? <Label theme={theme} muted>在当前工作区打开一个会话，画板会显示它的活动。</Label> :
       <GraphCanvas theme={theme} graph={graph} selected={selected ?? null} select={setFocus} cards={cards} />}
+    {selected && detail && renderFlows(selected, detail.workspaceId)}
     {nativeDetail && <Box theme={theme}>
       <Row>
         <Label theme={theme} strong>{nativeDetail.work.title}</Label>

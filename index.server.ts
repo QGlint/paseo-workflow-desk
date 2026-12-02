@@ -35,7 +35,7 @@ export default function contribute(server: PluginServerContext) {
   };
   const jobs = new Jobs((scope) => notify(scope.id));
   const workflows = new Workflows(jobs, notify);
-  const batches = new ProjectBatches();
+  const batches = new ProjectBatches(notify);
   const callbackGuard = new CallbackGuard();
 
   async function observe(scope: WorkspaceScope, paseo: PaseoApi) {
@@ -353,8 +353,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(workspaceState, async ({ workspaceId }, { paseo }) => {
     const scope = await workspaceScope(paseo, workspaceId);
     await observe(scope, paseo);
-    const [templates, runs, work, agents, { profile, issue }] = await Promise.all([
-      workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), paseo.agents.list(), readProject(scope.cwd),
+    const [templates, runs, work, chatBatches, agents, { profile, issue }] = await Promise.all([
+      workflows.listTemplates(scope), workflows.listRuns(scope), jobs.list(scope), batches.list(scope), paseo.agents.list(), readProject(scope.cwd),
     ]);
     if (profile?.reports) batches.observe(scope, paseo);
     if (profile?.acceptance) projectObservers.get(profile.root)?.workspaces.add(scope.id);
@@ -378,6 +378,7 @@ export default function contribute(server: PluginServerContext) {
       templates: templates.sort((a, b) => a.graph.name.localeCompare(b.graph.name)),
       runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       jobs: work.map((job) => projectJob(job, runsById.get(job.runId))).sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
+      batches: chatBatches,
       parents: agents.entries.map(({ agent }) => agent)
         .filter((agent) => agent.workspaceId === workspaceId && !agent.archivedAt && !agent.metadata?.[nodeMetadataKey])
         .map((agent) => ({ id: agent.id, title: agent.title || agent.id, provider: agent.provider })),

@@ -236,7 +236,8 @@ test("declared receipt fingerprint deduplicates mirrored results and rejects cha
 
 test("ordinary chat batches wait for all members, reject other recipients, and resume without duplicate callbacks", async (t) => {
   const { scope, paseo, notifications } = await setup(t);
-  const first = new ProjectBatches();
+  const changed: string[] = [];
+  const first = new ProjectBatches((id) => { changed.push(id); });
   const resumed = new ProjectBatches();
   t.after(() => Promise.all([first.stop(), resumed.stop()]));
   await writeFile(join(scope.cwd, "config.txt"), "xc7");
@@ -248,6 +249,10 @@ test("ordinary chat batches wait for all members, reject other recipients, and r
   await saveDocument(batch.members[0].receiptFile, { exitCode: 0, gate: "pass", summary: "rtl", evidence: ["config.txt"] });
   await first.scan(scope, paseo);
   assert.equal(notifications.length, 0);
+  assert.deepEqual((await first.list(scope))[0].members.map(({ result }) => result?.status), ["completed", undefined, undefined]);
+  assert.deepEqual(changed, [scope.id, scope.id]);
+  await first.scan(scope, paseo);
+  assert.equal(changed.length, 2);
   await first.stop();
   await saveDocument(batch.members[1].receiptFile, { exitCode: 7, gate: "fail", summary: "sim", evidence: ["config.txt"], firstFailure: "config.txt" });
   await resumed.scan(scope, paseo);
@@ -260,6 +265,12 @@ test("ordinary chat batches wait for all members, reject other recipients, and r
   const result = await resumed.status(scope, "parent", input.batchId);
   assert.equal(result.batch.status, "sent");
   assert.deepEqual(result.summary, { batchId: input.batchId, passed: 1, failed: 1, unknown: 1, firstFailure: "config.txt" });
+  const [visible] = await resumed.list(scope);
+  assert.equal(visible.recipient, "parent");
+  assert.equal(visible.summaryFile, batch.summaryFile);
+  assert.deepEqual(visible.members.map(({ result }) => result?.status), ["completed", "failed", "review"]);
+  await saveDocument(join(scope.directory, "project-batches", `${input.batchId}.json`), { ...result.batch, progress: undefined });
+  assert.deepEqual((await resumed.list(scope))[0], visible);
   await resumed.scan(scope, paseo);
   assert.equal(notifications.length, 1);
 });

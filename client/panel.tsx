@@ -1,12 +1,13 @@
 import { useAgent, usePaseo, useRpc, useSubscription, useTabState, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
 import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, reviewReceipt, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
-  type Graph, type Job, type Run, type Template } from "../shared/contracts.ts";
+  type BatchView, type Graph, type Job, type Run, type Template, type WorkspaceState } from "../shared/contracts.ts";
 import { effectiveReceipt } from "../shared/receipt-outcome.ts";
 import { ActivityBoard } from "./activity.tsx";
+import { BatchDetail, callbackStatusText } from "./batch-detail.tsx";
 import { useWorkspaceAgentSelection } from "./selection.ts";
 import { CanvasEditor, GraphCanvas, initialGraph, starterGraph } from "./canvas.tsx";
 import { KnowledgePanel } from "./knowledge.tsx";
@@ -99,14 +100,14 @@ function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelPro
   </Box>;
 }
 
-function RunDetail({ theme, workspaceId, navigation, run, jobs }: Pick<PluginWorkspacePanelProps, "theme" | "workspaceId" | "navigation"> & {
-  run: Run; jobs: Job[];
+function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, initialAttempt }: Pick<PluginWorkspacePanelProps, "theme" | "workspaceId" | "navigation"> & {
+  run: Run; jobs: Job[]; initialNodeId?: string; initialAttempt?: number;
 }) {
   const control = useRpc(controlRun);
   const readArtifact = useRpc(readEvidence);
   const [artifact, setArtifact] = useState<{ path: string; text: string; nextOffset: number; size: number; binary: boolean } | null>(null);
-  const [nodeId, setNode] = useState<string | null>(null);
-  const [attemptId, setAttempt] = useState<number | null>(null);
+  const [nodeId, setNode] = useState<string | null>(initialNodeId ?? null);
+  const [attemptId, setAttempt] = useState<number | null>(initialAttempt ?? null);
   const [jobId, setJob] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -148,7 +149,7 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs }: Pick<PluginWor
         {["running", "paused", "review"].includes(run.status) && <Action theme={theme} title="取消运行" danger disabled={busy} onPress={() => void act("cancel")} />}
         {run.status === "running" && <Action theme={theme} title="暂停派发" disabled={busy} onPress={() => void act("pause")} />}
         {run.status === "paused" && <Action theme={theme} title="继续派发" disabled={busy} onPress={() => void act("resume")} />}
-        {navigation && run.parentId && <Action theme={theme} title="打开主会话" onPress={() => navigation.openAgent({ agentId: run.parentId! })} />}
+        {navigation && run.parentId && <Action theme={theme} title="打开发起会话" onPress={() => navigation.openAgent({ agentId: run.parentId! })} />}
       </Row>
     </Box>
     <GraphCanvas theme={theme} graph={run.template.graph} selected={activeNode?.id ?? null} select={selectNode}
@@ -196,10 +197,65 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs }: Pick<PluginWor
   </View>;
 }
 
+type AgentFlow = { id: string; name: string; label: string; createdAt: string; priority: number } & (
+  { run: Run; nodeId?: string; attempt?: number } | { batch: BatchView }
+);
+type AgentFlowsProps = Pick<PluginWorkspacePanelProps, "theme" | "workspaceId" | "navigation"> & { agentId: string };
+
+function AgentFlows({ theme, workspaceId, navigation, agentId, data }: AgentFlowsProps & { data?: WorkspaceState }) {
+  const [selectedId, select] = useState<string | null>(null);
+  const flows = useMemo(() => {
+    const options: AgentFlow[] = [];
+    if (!data) return options;
+    for (const run of data.runs) {
+      const owned = run.parentId === agentId;
+      const node = owned ? undefined : run.nodes.find(({ attempts }) => attempts.some((attempt) => attempt.agentId === agentId));
+      if (!owned && !node) continue;
+      const role = node && run.template.graph.nodes.find(({ id }) => id === node.id)?.data.label;
+      const active = ["running", "paused", "review", "canceling"].includes(run.status);
+      options.push({ id: `run:${run.id}`, name: run.template.graph.name, createdAt: run.createdAt,
+        label: [role, statusText[run.status]].filter(Boolean).join(" · "), priority: (owned ? 0 : 2) + Number(!active),
+        run, nodeId: node?.id, attempt: node?.attempts.find((attempt) => attempt.agentId === agentId)?.number });
+    }
+    for (const batch of data.batches.filter(({ recipient }) => recipient === agentId)) {
+      options.push({ id: `batch:${batch.batchId}`, name: batch.label, createdAt: batch.createdAt,
+        label: callbackStatusText[batch.status], priority: Number(batch.status === "sent"), batch });
+    }
+    return options.sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
+  }, [agentId, data]);
+  const selected = flows.find(({ id }) => id === selectedId) ?? flows[0];
+  if (!selected || !data) return null;
+  const nameCounts = new Map<string, number>();
+  for (const flow of flows) nameCounts.set(flow.name, (nameCounts.get(flow.name) ?? 0) + 1);
+  return <View style={{ gap: 10 }}>
+    <Label theme={theme} strong>会话流程</Label>
+    {flows.length > 1 && <Row>{flows.map((flow) => <Action key={flow.id} theme={theme} selected={flow.id === selected.id}
+      title={`${flow.name}${nameCounts.get(flow.name)! > 1 ? ` ${flow.id.split(":")[1].slice(0, 8)}` : ""} · ${flow.label}`}
+      onPress={() => select(flow.id)} />)}</Row>}
+    {"run" in selected
+      ? <RunDetail key={selected.id} theme={theme} navigation={navigation} workspaceId={selected.run.workspaceId ?? workspaceId}
+        run={selected.run} jobs={data.jobs} initialNodeId={selected.nodeId} initialAttempt={selected.attempt} />
+      : <BatchDetail key={selected.id} theme={theme} batch={selected.batch} />}
+  </View>;
+}
+
+function useWorkspaceSnapshot(hostId: string, workspaceId: string) {
+  const getState = useRpc(workspaceState);
+  const snapshot = useQuery({ queryKey: ["workflow-desk", hostId, workspaceId], queryFn: () => getState({ workspaceId }), gcTime: 0 });
+  const refresh = () => { void snapshot.refetch(); };
+  useSubscription(workspaceUpdates, { workspaceId }, refresh);
+  return { snapshot, refresh };
+}
+
+function LinkedAgentFlows({ hostId, ...props }: AgentFlowsProps & { hostId: string }) {
+  const { snapshot } = useWorkspaceSnapshot(hostId, props.workspaceId);
+  if (snapshot.error) return <Label theme={props.theme}>{errorText(snapshot.error)}</Label>;
+  return <AgentFlows {...props} data={snapshot.data} />;
+}
+
 export function Panel({ theme, layout, workspaceId, host, tab, navigation }: PluginWorkspacePanelProps) {
   const workspaceName = useWorkspace(workspaceId, (workspace) => workspace.title || workspace.name);
   const [tabState, setTabState] = useTabState(tab, tabSchema, defaultTab);
-  const getState = useRpc(workspaceState);
   const save = useRpc(saveTemplate);
   const migrate = useRpc(importLegacy);
   const [migration, setMigration] = useState("");
@@ -212,9 +268,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const [roundKey, setRoundKey] = useState("");
   const [artifactInput, setArtifactInput] = useState("");
   const start = useRpc(startRun);
-  const snapshot = useQuery({ queryKey: ["workflow-desk", host.id, workspaceId], queryFn: () => getState({ workspaceId }), gcTime: 0 });
-  const refresh = () => { void snapshot.refetch(); };
-  useSubscription(workspaceUpdates, { workspaceId }, refresh);
+  const { snapshot, refresh } = useWorkspaceSnapshot(host.id, workspaceId);
 
   const [template, setTemplate] = useState<Template | null>(null);
   const [draft, setDraft] = useState<Graph>(starterGraph);
@@ -320,7 +374,11 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
           onPress={() => { setTabState({ ...tabState, section: "detail", runId: run.id }); setShowHistory(false); }} />)}
       </Row>}
       {tabState.section === "board" && <ActivityBoard key={selection?.revision ?? workspaceId} theme={theme} hostId={host.id}
-        workspaceId={workspaceId} preferredAgent={preferredAgent} navigation={navigation} onRoot={setObservedAgent} />}
+        workspaceId={workspaceId} preferredAgent={preferredAgent} navigation={navigation} onRoot={setObservedAgent}
+        renderFlows={(agentId, ownerWorkspaceId) => ownerWorkspaceId && ownerWorkspaceId !== workspaceId
+          ? <LinkedAgentFlows key={`${ownerWorkspaceId}/${agentId}`} theme={theme} navigation={navigation} hostId={host.id}
+            workspaceId={ownerWorkspaceId} agentId={agentId} />
+          : <AgentFlows key={agentId} theme={theme} navigation={navigation} workspaceId={workspaceId} agentId={agentId} data={snapshot.data} />} />}
       {tabState.section === "canvas" && <>
         {snapshot.data?.projectIssue && <Label theme={theme}>{snapshot.data.projectIssue}</Label>}
         <Row>

@@ -171,14 +171,27 @@ export const jobSchema = z.object({
 export const nodeIdentity = z.object({ workspaceId: id, runId: uuid, nodeId: id, attempt: z.number().int().positive() });
 export const nodeMetadataKey = "workflow-desk.node";
 
+export const batchMemberResultSchema = receiptSchema.pick({ gate: true, exitCode: true, summary: true, pid: true, executionHost: true }).extend({
+  name: id, status: z.enum(["completed", "failed", "review"]),
+});
+export const batchViewSchema = z.object({
+  batchId: uuid, recipient: id, label: z.string(), createdAt: z.string(),
+  status: z.enum(["waiting", "sending", "sent", "review"]),
+  members: z.array(z.object({ name: id, result: batchMemberResultSchema.optional() })),
+  firstError: z.string().optional(), summaryFile: z.string().optional(),
+});
+export type BatchView = z.output<typeof batchViewSchema>;
+
 export const workspaceState = defineRpc({
   name: "workspace.state", input: scope,
   output: z.object({
     templates: z.array(templateSchema), projectTemplates: z.array(templateSchema), projectIssue: z.string().optional(),
     acceptanceTemplate: uuid.optional(), callbackOnly: z.boolean().optional(), requiresArtifact: z.boolean().optional(), runs: z.array(runSchema), jobs: z.array(jobSchema),
+    batches: z.array(batchViewSchema).default([]),
     parents: z.array(z.object({ id, title: z.string(), provider: z.string() })),
   }),
 });
+export type WorkspaceState = z.output<typeof workspaceState.output>;
 export const workspaceUpdates = defineSubscription({
   name: "workspace.updates", input: scope, event: z.object({ changed: z.literal(true) }),
 });
