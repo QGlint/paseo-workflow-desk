@@ -4,7 +4,7 @@ A workspace panel for building and running visual workflows with native Paseo ag
 
 ## Install
 
-Use Paseo 0.18.2 or 0.18.1 and a configured provider, such as Codex or CodeBuddy. On the target daemon, enable plugins and install the repository:
+Use Paseo 0.18.1 or later and a configured provider, such as Codex or CodeBuddy. On the target daemon, enable plugins and install the repository:
 
 ```sh
 paseo plugin add git:QGlint/paseo-workflow-desk
