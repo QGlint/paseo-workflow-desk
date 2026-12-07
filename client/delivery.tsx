@@ -5,7 +5,7 @@ import { controlDelivery, type Delivery, type ModelSelection, type WorkspaceStat
 import { Action, Box, Label, Row, errorText } from "./ui.tsx";
 
 export const deliveryLabels: Record<Delivery["status"], string> = {
-  held: "等待投递确认", sending: "正在提交", submitted: "通知已提交", started: "会话已开始新轮次", finished: "回调轮次已结束", review: "投递结果待核对",
+  held: "等待投递确认", sending: "正在提交", submitted: "通知已提交，等待会话接收", started: "会话已收到回调", finished: "回调轮次已结束", review: "投递结果待核对",
 };
 
 export function modelLabel(model?: ModelSelection) {

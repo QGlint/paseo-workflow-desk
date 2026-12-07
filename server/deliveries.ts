@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { deliverySchema, type Delivery, type ModelSelection } from "../shared/contracts.ts";
 import { publishCallbackSummary } from "./callback-guard.ts";
 import { decisionHash, serializeDecision } from "./decisions.ts";
@@ -27,6 +27,7 @@ type Checkpoint = {
   pending: string;
   results: { name: string; status: string; summary?: string; evidence?: string[] }[];
 };
+type TimelineEntries = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>["entries"];
 
 function deliveryPath(scope: WorkspaceScope, id: string) {
   return documentPath(scope, "deliveries", id);
@@ -81,8 +82,11 @@ export class Deliveries {
       return this.put(scope, { ...entry, actual, status: "held", issue: "接收会话的模型或推理档已变更，等待用户确认。" });
     }
     const pending = await this.put(scope, { ...entry, expected: entry.expected ?? actual, actual, issue: undefined, status: "sending" });
+    // Native Codex can deliver into the active turn on hosts exposing the durable queue API.
+    const activeTurnBehavior = target.status === "running" && target.activeTurn && actual.provider === "codex" && "queue" in handle
+      ? "steer" : "queue";
     try {
-      await handle.send(text, { messageId: `workflow-desk:decision:${entry.id}`, sourceAgentId: entry.recipient, activeTurnBehavior: "queue" });
+      await handle.send(text, { messageId: `workflow-desk:decision:${entry.id}`, sourceAgentId: entry.recipient, activeTurnBehavior });
     } catch (error) {
       return this.put(scope, { ...pending, status: "review", issue: String(error).slice(0, 1000) });
     }
@@ -129,34 +133,59 @@ export class Deliveries {
     }
   }
 
+  async reconcile(scope: WorkspaceScope, paseo: PaseoApi) {
+    const byRecipient = new Map<string, Delivery[]>();
+    for (const entry of await this.list(scope)) {
+      if (entry.status !== "submitted" || entry.turnId) continue;
+      const related = byRecipient.get(entry.recipient) ?? [];
+      related.push(entry);
+      byRecipient.set(entry.recipient, related);
+    }
+    for (const [recipient, related] of byRecipient) {
+      const handle = paseo.agents.ref(recipient);
+      const page = await handle.timeline.refetch({ direction: "tail", limit: 256 }).catch(() => null);
+      if (page) await this.recordMatches(scope, handle, related, page.entries);
+    }
+  }
+
   async recordTurn(scope: WorkspaceScope, paseo: PaseoApi, recipient: string, turnId: string, outcome?: Delivery["outcome"]) {
     const relevant = (await this.list(scope)).filter((entry) => entry.recipient === recipient
       && ["sending", "submitted", "started", "review"].includes(entry.status) && (!entry.turnId || entry.turnId === turnId));
     if (!relevant.length) return;
     const handle = paseo.agents.ref(recipient);
     const { entries } = await handle.timeline.refetch({ direction: "tail", limit: 4, wholeTurns: true });
-    const messages = entries.filter((entry) => entry.turnId === turnId).flatMap(({ item, timestamp }) => {
-      if (item.type === "user_message") return [{ body: item.text, timestamp }];
+    await this.recordMatches(scope, handle, relevant, entries.filter((entry) => entry.turnId === turnId), outcome);
+  }
+
+  private async recordMatches(scope: WorkspaceScope, handle: PaseoAgentHandle, relevant: Delivery[], entries: TimelineEntries,
+    outcome?: Delivery["outcome"]) {
+    const messages = entries.flatMap(({ item, timestamp, turnId }) => {
+      if (!turnId) return [];
+      if (item.type === "user_message") return [{ body: item.text, timestamp, turnId }];
       if (item.type === "tool_call" && item.name === "agent_message" && item.detail.type === "plain_text") {
-        return [{ body: item.detail.text ?? "", timestamp }];
+        return [{ body: item.detail.text ?? "", timestamp, turnId }];
       }
       return [];
     });
+    const matches = relevant.flatMap((entry) => {
+      const message = messages.find(({ body }) => body.includes(marker(entry.id)));
+      return message ? [{ entry, message }] : [];
+    });
+    if (!matches.length) return;
     const snapshot = (await handle.refresh().catch(() => null))?.agent;
     const actual = modelSelection(snapshot);
     const usage = outcome ? snapshot?.lastUsage : undefined;
-    await Promise.all(relevant.map(async ({ id }) => {
-      const matched = messages.find(({ body }) => body.includes(marker(id)));
-      if (!matched) return;
-      const path = deliveryPath(scope, id);
+    await Promise.all(matches.map(async ({ entry: matched, message }) => {
+      const path = deliveryPath(scope, matched.id);
       await serializeDecision(path, async () => {
         const entry = await readDocument(path, deliverySchema);
-        if (!entry || entry.recipient !== recipient || entry.status === "finished" || entry.status === "held") return;
+        if (!entry || entry.recipient !== matched.recipient || entry.status === "finished" || entry.status === "held"
+          || (entry.turnId && entry.turnId !== message.turnId) || (!outcome && entry.status === "started")) return;
         const changed = actual && !modelMatches(entry.approvedModel ?? entry.expected, actual);
         await this.put(scope, { ...entry, actual: actual ?? entry.actual,
           issue: changed ? "关联轮次的当前模型或推理档与投递配置不一致。" : entry.status === "started" ? entry.issue : undefined,
           status: outcome ? "finished" : "started",
-          turnId, startedAt: entry.startedAt ?? matched.timestamp,
+          turnId: message.turnId, startedAt: entry.startedAt ?? message.timestamp,
           finishedAt: outcome ? new Date().toISOString() : undefined, outcome, usage: usage && deliverySchema.shape.usage.safeParse(usage).data });
       });
     }));

@@ -47,6 +47,7 @@ export default function contribute(server: PluginServerContext) {
     const next = (async () => {
       await workflows.watchReceipts(scope, paseo);
       await deliveries.recover(scope);
+      await deliveries.reconcile(scope, paseo);
       const runs = await workflows.listRuns(scope);
       await Promise.all(runs.map((run) => workflows.recover(scope, paseo, run.id)));
     })().finally(() => observing.delete(scope.directory));
@@ -195,13 +196,14 @@ export default function contribute(server: PluginServerContext) {
     }),
     defineAgentTool({
       name: "wf_start_template",
-      description: "Dispatch the entire requested project template and return immediately. Workflow Desk advances its nodes and sends one outcome callback to this chat. Supply the stable roundKey and declared artifact for managed templates, or reuse the same runId on retry for other templates.",
+      description: "Dispatch the requested template and return immediately. After dispatch, report the run ID and finish this turn. Workflow Desk advances its nodes and sends the outcome. Never wait for it in a shell or poll for its receipt. Supply the stable roundKey and declared artifact for managed templates, or reuse the same runId on retry for other templates.",
       input: runRequest,
       execute: async (input, { agent, paseo }) => {
         const { scope } = await dispatchContext(agent, paseo);
         const run = await startInWorkspace(scope, paseo, { ...input, parentId: agent.id, completionCallback: true });
         return { structuredContent: { id: run.id, name: run.template.graph.name, status: run.status,
-          callbackRecipient: run.parentId, callbackStatus: run.notifications.round ?? "pending" } };
+          callbackRecipient: run.parentId, callbackStatus: run.notifications.round ?? "pending", nextAction: "end_turn",
+          handoff: "Report the run ID and end the turn. Let the callback trigger your next action. Do not watch receipt files, start a shell waiter, or poll." } };
       },
     }),
     defineAgentTool({

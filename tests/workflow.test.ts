@@ -644,3 +644,38 @@ test("delivery holds model changes, confirms a matched turn, and never retries a
   await assert.rejects(restarted.control(scope, paseo, queued.id, "approve"), /不可确认/);
   assert.equal(notifications.length, 1);
 });
+
+test("active native Codex callbacks can steer, while other recipients queue and keep one delivery", async (t) => {
+  const { scope, paseo } = await setup(t);
+  const deliveries = new Deliveries();
+  const sent: { text: string; activeTurnBehavior: string }[] = [];
+  let timeline: unknown[] = [];
+  let provider = "codex";
+  let supportsQueue = true;
+  paseo.agents.ref = () => ({
+    ...(supportsQueue && { queue: {} }),
+    refresh: async () => ({ agent: { workspaceId: scope.id, provider, model: "model", status: "running", activeTurn: { id: "active" } } }),
+    timeline: { refetch: async () => ({ entries: timeline }) },
+    send: async (text: string, { activeTurnBehavior }: { activeTurnBehavior: string }) => { sent.push({ text, activeTurnBehavior }); },
+  }) as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  const request = (sourceId: string) => deliveries.request(scope, paseo, { source: "run", sourceId, decision: "round",
+    recipient: "parent", expected: { provider, model: "model" }, summaryFile: "/reports/result.json" }, ["candidate", "result"],
+    { title: "test", outcome: "completed", pending: "Check results", results: [] });
+  const source = randomUUID();
+  const active = await request(source);
+  assert.equal(sent[0].activeTurnBehavior, "steer");
+  assert.equal(active.status, "submitted");
+  timeline = [{ turnId: "active", timestamp: new Date().toISOString(), item: { type: "tool_call", name: "agent_message",
+    detail: { type: "plain_text", text: sent[0].text } } }];
+  await deliveries.reconcile(scope, paseo);
+  assert.equal((await request(source)).status, "started");
+  assert.equal(sent.length, 1);
+  await deliveries.recordTurn(scope, paseo, "parent", "active", "completed");
+  assert.equal((await request(source)).status, "finished");
+  supportsQueue = false;
+  await request(randomUUID());
+  supportsQueue = true;
+  provider = "codebuddy-code";
+  await request(randomUUID());
+  assert.deepEqual(sent.map(({ activeTurnBehavior }) => activeTurnBehavior), ["steer", "queue", "queue"]);
+});
