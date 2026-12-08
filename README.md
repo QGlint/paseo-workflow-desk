@@ -10,7 +10,7 @@ Use Paseo 0.18.1 or later and a configured provider, such as Codex or CodeBuddy.
 paseo plugin add git:QGlint/paseo-workflow-desk
 ```
 
-Click **看板** in the workspace header or the active chat's composer. Use **未完成**, **最近 10 个**, or **全部** to choose the workflows shown. Each dispatch parent stays visible above its child workflows. Sibling cards share a row and wrap when space runs out. Use the count on a parent card to collapse or expand its branch. Scroll to zoom, drag the background to pan, and drag a card to adjust its position in the tab. Open the conversation, mark the card as read, or open its flow directly on the card. **会话管理** shows flow controls beside a status list for switching child sessions in the same panel. Use **工作流知识库** to read workspace lessons and reference material.
+Click **看板** in the workspace header or the active chat's composer. Use **未完成**, **最近 10 个**, or **全部** to choose the workflows shown. Each dispatch parent stays visible above its child workflows. Sibling cards share a row and wrap when space runs out. Use the count on a parent card to collapse or expand its branch. Scroll to move through the board, or hold **Ctrl** while scrolling to zoom. Drag the background to pan and drag a card to adjust its position in the tab. Connections reroute around cards after a move. Open the conversation, mark the card as read, or open its flow directly on the card. **会话管理** shows flow controls beside a status list for switching child sessions in the same panel. Use **工作流知识库** to read workspace lessons and reference material.
 
 ## Plan and run a workflow
 

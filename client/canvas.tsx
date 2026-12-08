@@ -5,12 +5,13 @@ import { PanResponder, Platform, Pressable, ScrollView, Text, View } from "react
 import { graphSchema, rolesList, roleSave, type Graph, type GraphLine, type GraphNode, type RunNode, type Role } from "../shared/contracts.ts";
 import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
 import { useWebDrag, type Point } from "./drag.ts";
+import { routeCanvasEdges } from "./edge-routing.ts";
 
 const CARD_WIDTH = 164;
 const CARD_HEIGHT = 84;
 const PADDING = 24;
 const kinds: Record<string, string> = { start: "启动", end: "结束", step: "阶段", agent: "角色", parent: "父角色", task: "上下文", command: "命令", external: "外部作业", join: "汇合门禁", approval: "人工审批", pause: "人工审批", proxy: "角色别名" };
-type CanvasWheel = { deltaY: number; ctrlKey: boolean; metaKey: boolean; preventDefault(): void };
+type CanvasWheel = { deltaY: number; ctrlKey: boolean; preventDefault(): void };
 type WheelTarget = {
   addEventListener(name: "wheel", listener: (event: CanvasWheel) => void, options: { passive: boolean }): void;
   removeEventListener(name: "wheel", listener: (event: CanvasWheel) => void): void;
@@ -167,16 +168,23 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
     },
   });
   const cardWidth = fill ? 190 : CARD_WIDTH;
-  const positions = graph.nodes.map(nodePosition);
-  const origin = {
-    x: Math.min(...positions.map((point) => point.x), ...(move || !positions.length ? [0] : [])) - PADDING,
-    y: Math.min(...positions.map((point) => point.y), ...(move || !positions.length ? [0] : [])) - PADDING,
-  };
-  const plotted = new Map(graph.nodes.map((node, index) => [node.id, {
-    x: positions[index].x - origin.x, y: positions[index].y - origin.y,
-  }]));
-  const width = Math.max(move && !fill ? 580 : 260, ...positions.map((point) => point.x - origin.x + cardWidth + PADDING));
-  const height = Math.max(245, ...positions.map((point) => point.y - origin.y + CARD_HEIGHT + PADDING));
+  const editable = Boolean(move);
+  const geometry = JSON.stringify(graph.nodes.map((node, index) => [node.id, nodePosition(node, index)]));
+  const connections = JSON.stringify(graph.lines.map(({ id, source, target }) => ({ id, source, target })));
+  const { origin, plotted, width, height } = useMemo(() => {
+    const nodes = JSON.parse(geometry) as [string, Point][];
+    const positions = nodes.map(([, point]) => point);
+    const anchors = editable || !positions.length ? [0] : [];
+    const origin = {
+      x: Math.min(...positions.map((point) => point.x), ...anchors) - PADDING,
+      y: Math.min(...positions.map((point) => point.y), ...anchors) - PADDING,
+    };
+    const plotted = new Map(nodes.map(([id, { x, y }]) => [id, { x: x - origin.x, y: y - origin.y }]));
+    const width = Math.max(editable && !fill ? 580 : 260, ...positions.map((point) => point.x - origin.x + cardWidth + PADDING));
+    const height = Math.max(245, ...positions.map((point) => point.y - origin.y + CARD_HEIGHT + PADDING));
+    return { origin, plotted, width, height };
+  }, [editable, geometry, cardWidth, fill]);
+  const paths = useMemo(() => routeCanvasEdges(plotted, cardWidth, CARD_HEIGHT, JSON.parse(connections)), [plotted, cardWidth, connections]);
   const fit = (!move || fill) && viewportWidth ? Math.max(.62, Math.min(1, (viewportWidth - 3) / width)) : 1;
   const zoom = manualZoom ?? fit;
   useEffect(() => {
@@ -184,13 +192,13 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
     const element = viewport.current as unknown as WheelTarget;
     if (typeof element.addEventListener !== "function") return;
     function wheel(event: CanvasWheel) {
-      if (!event.deltaY || (!fill && !event.ctrlKey && !event.metaKey)) return;
+      if (!event.ctrlKey || !event.deltaY) return;
       event.preventDefault();
       setManualZoom((current) => Math.max(.4, Math.min(2, (current ?? fit) * (event.deltaY > 0 ? .92 : 1.087))));
     }
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, [fill, fit]);
+  }, [fit]);
   return (
     <View ref={viewport} style={{ gap: 8, flex: fill ? 1 : undefined, minHeight: 0 }} onLayout={({ nativeEvent }) => {
       setViewportWidth(nativeEvent.layout.width); setViewportHeight(nativeEvent.layout.height);
@@ -205,36 +213,27 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
         <ScrollView ref={vertical} nestedScrollEnabled style={{ height: fill ? Math.max(1, viewportHeight - 2) : Math.min(440, Math.max(250, height * zoom)), width: Math.max(viewportWidth - 2, width * zoom) }}>
           <View style={{ width: width * zoom, height: height * zoom }}>
             {graph.lines.map((edge) => {
-              const from = plotted.get(edge.source), to = plotted.get(edge.target);
-              if (!from || !to) return null;
-              const vertical = Math.abs(to.y - from.y) > Math.abs(to.x - from.x);
-              const forward = vertical ? to.y >= from.y : to.x >= from.x;
-              const x = (from.x + (vertical ? cardWidth / 2 : forward ? cardWidth : 0)) * zoom;
-              const y = (from.y + (vertical ? forward ? CARD_HEIGHT : 0 : CARD_HEIGHT / 2)) * zoom;
-              const targetX = (to.x + (vertical ? cardWidth / 2 : forward ? 0 : cardWidth)) * zoom;
-              const targetY = (to.y + (vertical ? forward ? 0 : CARD_HEIGHT : CARD_HEIGHT / 2)) * zoom;
-              const dx = targetX - x;
-              const dy = targetY - y;
-              const length = Math.hypot(dx, dy);
-              const angle = Math.atan2(dy, dx);
+              const path = paths.get(edge.id);
+              if (!path) return null;
               const grouping = edge.sourceHandle === "group-out";
-              if (fill && grouping && to.y >= from.y + CARD_HEIGHT + 12) {
-                const left = (from.x + cardWidth / 2) * zoom, right = (to.x + cardWidth / 2) * zoom;
-                const top = (from.y + CARD_HEIGHT) * zoom, bottom = to.y * zoom;
-                const rail = bottom - 12 * zoom;
-                return <View pointerEvents="none" key={edge.id} style={{ position: "absolute", left: 0, top: 0 }}>
-                  <View style={{ position: "absolute", left, top, width: 1, height: rail - top, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
-                  <View style={{ position: "absolute", left: Math.min(left, right), top: rail, width: Math.abs(left - right), height: 1, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
-                  <View style={{ position: "absolute", left: right, top: rail, width: 1, height: bottom - rail, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
-                </View>;
-              }
-              const color = grouping ? theme.colors.border : edge.condition?.type === "fail" ? theme.colors.statusDanger :
+              const color = grouping ? theme.colors.foregroundMuted : edge.condition?.type === "fail" ? theme.colors.statusDanger :
                 edge.condition?.type === "pass" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
-              return <View pointerEvents="none" key={edge.id} style={{
-                position: "absolute", left: x + (dx - length) / 2, top: y + dy / 2,
-                width: length, height: grouping ? 1 : 2, backgroundColor: color, transform: [{ rotate: `${angle}rad` }],
-              }}>{!grouping && <View style={{ position: "absolute", right: 0, top: -3, width: 7, height: 7,
-                borderTopWidth: 2, borderRightWidth: 2, borderColor: color, transform: [{ rotate: "45deg" }] }} />}</View>;
+              const end = path.at(-1)!, previous = path.at(-2)!;
+              const dx = Math.sign(end.x - previous.x), dy = Math.sign(end.y - previous.y);
+              const angle = Math.atan2(dy, dx);
+              const thickness = (grouping ? 1 : 2) * zoom;
+              return <View pointerEvents="none" key={edge.id} style={{ position: "absolute", left: 0, top: 0, opacity: grouping ? .55 : 1 }}>
+                {path.slice(1).map((point, index) => {
+                  const from = path[index];
+                  return <View key={index} testID="workflow-edge-segment" style={{ position: "absolute",
+                    left: Math.min(from.x, point.x) * zoom - thickness / 2, top: Math.min(from.y, point.y) * zoom - thickness / 2,
+                    width: Math.abs(point.x - from.x) * zoom + thickness, height: Math.abs(point.y - from.y) * zoom + thickness,
+                    backgroundColor: color }} />;
+                })}
+                {!grouping && <View style={{ position: "absolute", left: end.x * zoom - dx * 5 - 3.5, top: end.y * zoom - dy * 5 - 3.5,
+                  width: 7, height: 7, borderTopWidth: 2, borderRightWidth: 2, borderColor: color,
+                  transform: [{ rotate: `${angle + Math.PI / 4}rad` }] }} />}
+              </View>;
             })}
             {graph.nodes.map((node) => {
               const stateId = node.kind === "proxy" ? node.proxySourceId ?? node.id : node.id;
