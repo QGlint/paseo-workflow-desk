@@ -1,9 +1,9 @@
-import { useAgent, usePaseo, useRpc, useSubscription, useTabState, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useAgent, useAgents, usePaseo, useRpc, useSubscription, useTabState, useWorkspace, type AgentRef, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { z } from "zod";
-import { cancelJob, controlRun, importLegacy, readEvidence, readJob, receiptSchema, reviewReceipt, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
+import { cancelJob, controlRun, createFlowDraft, importLegacy, readEvidence, readJob, receiptSchema, reviewReceipt, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
   type BatchView, type Delivery, type Graph, type Job, type Run, type Template, type WorkspaceState } from "../shared/contracts.ts";
 import { effectiveReceipt } from "../shared/receipt-outcome.ts";
 import { ActivityBoard } from "./activity.tsx";
@@ -13,15 +13,17 @@ import { RegisterBatch } from "./register-batch.tsx";
 import { useWorkspaceAgentSelection } from "./selection.ts";
 import { CanvasEditor, GraphCanvas, initialGraph, starterGraph } from "./canvas.tsx";
 import { KnowledgePanel } from "./knowledge.tsx";
+import { TeamSetup, TeamWork } from "./team.tsx";
 import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
 
 const tabSchema = z.object({
   section: z.enum(["board", "canvas", "knowledge", "detail"]).default("board"),
   runId: z.string().nullable(),
   templateId: z.string().nullable().default(null),
+  filter: z.enum(["pending", "recent", "all"]).default("pending"),
+  read: z.record(z.string(), z.string()).default({}),
 });
-const defaultTab: z.infer<typeof tabSchema> = { section: "board", runId: null, templateId: null };
-const views = { board: "画板", canvas: "模板", knowledge: "知识库" } as const;
+const defaultTab: z.infer<typeof tabSchema> = { section: "board", runId: null, templateId: null, filter: "pending", read: {} };
 
 function JobDetail({ theme, workspaceId, job }: { theme: PluginWorkspacePanelProps["theme"]; workspaceId: string; job: Job }) {
   const read = useRpc(readJob);
@@ -119,6 +121,7 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, i
     ?? [...run.nodes].reverse().find((node) => node.attempts.length)
     ?? run.nodes[0];
   const attempt = activeNode?.attempts.find((value) => value.number === attemptId) ?? activeNode?.attempts.at(-1);
+  const retryLimit = run.template.graph.nodes.find(({ id }) => id === activeNode?.id)?.data.retryLimit;
   const attention = useAgent(attempt?.agentId ?? run.parentId ?? "", (agent) => agent.attentionReason);
   const nodeJobs = attempt ? jobs.filter((job) => job.id === attempt.jobId) : [];
   const job = nodeJobs.find((record) => record.id === jobId) ?? nodeJobs[0];
@@ -157,6 +160,7 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, i
     <GraphCanvas theme={theme} graph={run.template.graph} selected={activeNode?.id ?? null} select={selectNode}
       states={new Map(run.nodes.map((node) => [node.id, node.status]))}
       cards={new Map(run.nodes.map((node) => [node.id, { summary: node.issue ?? node.output }]))} />
+    <TeamWork theme={theme} workspaceId={workspaceId} run={run} nodeId={activeNode?.id} />
     {activeNode?.status === "approval" && <Row>
       <Action theme={theme} title="批准" disabled={busy} onPress={() => void act("approve")} />
       <Action theme={theme} title="拒绝" danger disabled={busy} onPress={() => void act("reject")} />
@@ -177,7 +181,9 @@ function RunDetail({ theme, workspaceId, navigation, run, jobs, initialNodeId, i
     </Box>}
     {!deliveries.length && Object.values(run.notifications).includes("review") && <Label theme={theme}>有通知待核对。</Label>}
     {deliveries.map((delivery) => <DeliveryCard key={delivery.id} theme={theme} workspaceId={workspaceId} delivery={delivery} recipients={recipients} />)}
-    {activeNode?.status === "review" && <Row><Action theme={theme} title="重试待核对节点" disabled={busy} onPress={() => void act("retry")} /></Row>}
+    {activeNode && <Label theme={theme} muted>{`已重试 ${Math.max(0, activeNode.attempts.length - 1)}${retryLimit === undefined ? " 次" : ` / ${retryLimit} 次`}`}</Label>}
+    {activeNode?.status === "review" && <Row><Action theme={theme} title="重试待核对节点"
+      disabled={busy || (retryLimit !== undefined && activeNode.attempts.length > retryLimit)} onPress={() => void act("retry")} /></Row>}
     {activeNode?.issue && <Label theme={theme}>{activeNode.issue}</Label>}
     {error && <Label theme={theme}>{error}</Label>}
     {activeNode && activeNode.attempts.length > 1 && <Row>
@@ -214,7 +220,7 @@ function AgentFlows({ theme, workspaceId, navigation, agentId, data }: AgentFlow
     const delivered = new Set(data.deliveries.filter(({ recipient }) => recipient === agentId).map(({ source, sourceId }) => `${source}:${sourceId}`));
     for (const run of data.runs) {
       const owned = run.parentId === agentId || delivered.has(`run:${run.id}`);
-      const node = owned ? undefined : run.nodes.find(({ attempts }) => attempts.some((attempt) => attempt.agentId === agentId));
+      const node = owned ? undefined : run.nodes.filter(({ attempts }) => attempts.some((attempt) => attempt.agentId === agentId)).at(-1);
       if (!owned && !node) continue;
       const role = node && run.template.graph.nodes.find(({ id }) => id === node.id)?.data.label;
       const active = ["running", "paused", "review", "canceling"].includes(run.status);
@@ -262,6 +268,46 @@ function LinkedAgentFlows({ hostId, ...props }: AgentFlowsProps & { hostId: stri
   return <AgentFlows {...props} data={snapshot.data} />;
 }
 
+function AgentRailRow({ theme, reference, selected, choose }: {
+  theme: PluginWorkspacePanelProps["theme"]; reference: AgentRef; selected: boolean; choose(id: string, workspaceId: string): void;
+}) {
+  const agent = useAgent(reference, ({ title, status, attentionReason, workspaceId, parentAgentId }) =>
+    ({ title, status, attentionReason, workspaceId, parentAgentId }));
+  if (!agent) return null;
+  const color = agent.attentionReason === "permission" ? theme.colors.statusWarning : agent.status === "error" ? theme.colors.statusDanger
+    : ["running", "initializing"].includes(agent.status) ? theme.colors.accent : agent.attentionReason === "finished" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
+  return <Pressable accessibilityRole="button" accessibilityState={{ selected }} onPress={() => choose(reference.id, agent.workspaceId)}
+    style={{ flexDirection: "row", gap: 8, alignItems: "center", padding: 8, marginLeft: agent.parentAgentId ? 12 : 0,
+      borderRadius: 7, backgroundColor: selected ? theme.colors.surface2 : undefined }}>
+    <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
+    <Text numberOfLines={1} style={{ color: theme.colors.foreground, flex: 1 }}>{agent.title || reference.id}</Text>
+  </Pressable>;
+}
+
+function AgentRail({ theme, host, workspaceId, selected, choose }: {
+  theme: PluginWorkspacePanelProps["theme"]; host: string; workspaceId: string; selected?: string;
+  choose(id: string, workspaceId: string): void;
+}) {
+  const agents = useAgents({ hosts: [host], groupBy: ({ parentAgentId }) => parentAgentId ?? "", orderBy: ["lastActivityAt", "desc"] });
+  const roots = useAgents({ hosts: [host], where: (agent) => agent.workspaceId === workspaceId
+    && !agent.background && !agent.parentAgentId, orderBy: ["lastActivityAt", "desc"] });
+  const children = new Map(agents.map(({ key, items }) => [key, items]));
+  const seen = new Set<string>();
+  const items: AgentRef[] = [];
+  function add(reference: AgentRef) {
+    if (seen.has(reference.id)) return;
+    seen.add(reference.id);
+    items.push(reference);
+    for (const child of children.get(reference.id) ?? []) add(child);
+  }
+  for (const root of roots) add(root);
+  return <>
+    <Label theme={theme} strong>会话</Label>
+    {items.map((reference) => <AgentRailRow key={reference.key} theme={theme} reference={reference}
+      selected={reference.id === selected} choose={choose} />)}
+  </>;
+}
+
 export function Panel({ theme, layout, workspaceId, host, tab, navigation }: PluginWorkspacePanelProps) {
   const workspaceName = useWorkspace(workspaceId, (workspace) => workspace.title || workspace.name);
   const [tabState, setTabState] = useTabState(tab, tabSchema, defaultTab);
@@ -269,7 +315,10 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const migrate = useRpc(importLegacy);
   const [migration, setMigration] = useState("");
   const [showExtras, setShowExtras] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
+  const createDraft = useRpc(createFlowDraft);
+  const [manager, setManager] = useState<{ agentId?: string; workspaceId: string; batchId?: string; nodeId?: string }>({ workspaceId });
+  const [independent, setIndependent] = useState(false);
+  const [compactSessions, setCompactSessions] = useState(false);
   const selection = useWorkspaceAgentSelection(usePaseo(), workspaceId);
   const preferredAgent = selection?.agentId;
   const [showInputs, setShowInputs] = useState(false);
@@ -284,7 +333,6 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const draftStart = useRef(draft);
   const [dirty, setDirty] = useState(false);
   const [parentId, setParentId] = useState<string | null>(null);
-  const [observedAgent, setObservedAgent] = useState<string | null>(null);
   const [showParents, setShowParents] = useState(false);
   const restored = useRef(false);
   const request = useRef<{ selection: string; id: string } | null>(null);
@@ -298,7 +346,7 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   const callbackOnly = Boolean(snapshot.data?.callbackOnly);
   const parents = snapshot.data?.parents ?? [];
   const parent = parents.find(({ id }) => id === parentId)
-    ?? parents.find(({ id }) => id === observedAgent)
+    ?? parents.find(({ id }) => id === (manager.agentId ?? preferredAgent))
     ?? (managed ? undefined : parents[0]);
 
   useEffect(() => {
@@ -340,61 +388,58 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
   }
 
   async function startDraft() {
-    if (!parent && (!managed || callbackOnly)) return;
-    const saved = template && !dirty ? template : await saveDraft();
+    if (template?.draft || dirty || !template) return;
+    const saved = template;
+    const recipient = independent && !callbackOnly && !managed ? null : parent?.id ?? null;
     const inputs = extraInputs.split("\n").map((path) => path.trim()).filter(Boolean);
-    const selection = JSON.stringify([saved.id, saved.revision, parent?.id, inputs, roundKey, artifactInput]);
+    const selection = JSON.stringify([saved.id, saved.revision, recipient, inputs, roundKey, artifactInput]);
     const runId = request.current?.selection === selection ? request.current.id : newId();
     request.current = { selection, id: runId };
-    const run = await start({ workspaceId, runId, templateId: saved.id, revision: saved.revision, parentId: parent?.id ?? null, inputs,
+    const run = await start({ workspaceId, runId, templateId: saved.id, revision: saved.revision, parentId: recipient, inputs,
       roundKey: managed ? roundKey.trim() : undefined, artifact: managed ? artifactInput.trim() || undefined : undefined });
     request.current = null;
-    setTabState({ section: "detail", runId: run.id, templateId: saved.id });
+    setManager({ workspaceId });
+    setTabState({ ...tabState, section: "detail", runId: run.id, templateId: saved.id });
   }
 
+  const chosenBatch = snapshot.data?.batches.find((batch) => batch.batchId === manager.batchId);
+  const onBoard = tabState.section === "board";
+  function openManager(target: { agentId?: string; runId?: string; batchId?: string; nodeId?: string }) {
+    const run = snapshot.data?.runs.find(({ id }) => id === target.runId);
+    setManager({ ...target, workspaceId: run?.workspaceId ?? workspaceId });
+    setTabState({ ...tabState, section: "detail", runId: target.runId ?? null });
+  }
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 20, gap: 14 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap",
-        gap: 10, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
-        <Row>{(Object.keys(views) as (keyof typeof views)[]).map((view) => {
-          const selected = tabState.section === view || (view === "board" && tabState.section === "detail");
-          return <Pressable key={view} accessibilityRole="button" accessibilityState={{ selected }}
-            onPress={() => { setError(""); setTabState({ ...tabState, section: view === "board" && currentRun ? "detail" : view }); }}
-            style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 6, backgroundColor: selected ? theme.colors.surface2 : undefined }}>
-            <Text style={{ fontSize: 13, fontWeight: selected ? "600" : "400", color: selected ? theme.colors.foreground : theme.colors.foregroundMuted }}>{views[view]}</Text>
-          </Pressable>;
-        })}</Row>
-        <Label theme={theme} muted>{callbackOnly ? "执行代理隔离 · " : ""}{workspaceName ?? "当前工作区"}</Label>
-      </View>
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0, padding: layout.compact ? 12 : 18, gap: 12 }}>
+      <Row>
+        <Action theme={theme} title="看板" selected={onBoard} onPress={() => setTabState({ ...tabState, section: "board" })} />
+        <Action theme={theme} title="会话管理" selected={!onBoard} onPress={() => setTabState({ ...tabState, section: "detail" })} />
+        {!onBoard && <>
+          <Action theme={theme} title="模板与角色" selected={tabState.section === "canvas"} onPress={() => setTabState({ ...tabState, section: "canvas" })} />
+          <Action theme={theme} title="工作流知识库" selected={tabState.section === "knowledge"} onPress={() => setTabState({ ...tabState, section: "knowledge" })} />
+        </>}
+        <Label theme={theme} muted>{workspaceName ?? "当前工作区"}</Label>
+      </Row>
       {snapshot.error && <Label theme={theme}>{errorText(snapshot.error)}</Label>}
       {error && <Label theme={theme}>{error}</Label>}
-      {(tabState.section === "board" || tabState.section === "detail") && <Row>
-        <Action theme={theme} title="会话活动" selected={tabState.section === "board"}
-          onPress={() => setTabState({ ...tabState, section: "board" })} />
-        {currentRun && <Action theme={theme} title="当前流程" selected={tabState.section === "detail"}
-          onPress={() => setTabState({ ...tabState, section: "detail" })} />}
-        <Action theme={theme} title="启用流程控制" onPress={() => setTabState({ ...tabState, section: "canvas" })} />
-        {!!snapshot.data?.runs.length && <Action theme={theme} title={showHistory ? "收起运行" : "切换运行"}
-          onPress={() => setShowHistory(!showHistory)} />}
-      </Row>}
-      {showHistory && (tabState.section === "board" || tabState.section === "detail") && <Row>
-        {snapshot.data?.runs.map((run) => <Action key={run.id} theme={theme} selected={run.id === tabState.runId}
-          title={`${run.template.graph.name} · ${run.id.slice(0, 8)} · ${statusText[run.status]}`}
-          onPress={() => { setTabState({ ...tabState, section: "detail", runId: run.id }); setShowHistory(false); }} />)}
-      </Row>}
-      {tabState.section === "board" && <ActivityBoard key={selection?.revision ?? workspaceId} theme={theme} hostId={host.id}
-        workspaceId={workspaceId} preferredAgent={preferredAgent} navigation={navigation} onRoot={setObservedAgent}
-        renderFlows={(agentId, ownerWorkspaceId) => ownerWorkspaceId && ownerWorkspaceId !== workspaceId
-          ? <LinkedAgentFlows key={`${ownerWorkspaceId}/${agentId}`} theme={theme} navigation={navigation} hostId={host.id}
-            workspaceId={ownerWorkspaceId} agentId={agentId} />
-          : <AgentFlows key={agentId} theme={theme} navigation={navigation} workspaceId={workspaceId} agentId={agentId} data={snapshot.data} />} />}
+      {onBoard ? <ActivityBoard theme={theme} hostId={host.id} workspaceId={workspaceId} navigation={navigation} data={snapshot.data}
+        filter={tabState.filter} onFilter={(filter) => setTabState({ ...tabState, filter })} read={tabState.read}
+        mark={(id, stamp) => setTabState({ ...tabState, read: Object.fromEntries([...Object.entries(tabState.read).filter(([key]) => key !== id), [id, stamp]].slice(-500)) })}
+        onOpen={openManager} onDraft={(agentId) => void perform(async () => {
+          if (dirty) throw new Error("请先保存或放弃当前编辑。");
+          const saved = await createDraft({ workspaceId, agentId });
+          selectTemplate(saved);
+          setTabState({ ...tabState, section: "canvas", templateId: saved.id });
+        })} /> : <View style={{ flex: 1, minHeight: 0, flexDirection: layout.compact ? "column-reverse" : "row", gap: 12 }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 12 }}>
+      {tabState.section === "detail" && layout.compact && <Action theme={theme} title="切换会话" onPress={() => setCompactSessions(!compactSessions)} />}
       {tabState.section === "canvas" && <>
         {snapshot.data?.projectIssue && <Label theme={theme}>{snapshot.data.projectIssue}</Label>}
         {snapshot.data?.externalRegistration && <RegisterBatch theme={theme} workspaceId={workspaceId} recipients={snapshot.data.parents} />}
         <Row>
           {projectTemplates.map((record) => <Action key={record.id} theme={theme} title={record.graph.name}
             selected={record.id === template?.id} disabled={dirty} onPress={() => selectTemplate(record)} />)}
-          {savedTemplates.map((record) => <Action key={record.id} theme={theme} title={record.graph.name}
+          {savedTemplates.map((record) => <Action key={record.id} theme={theme} title={record.draft ? `草稿 · ${record.graph.name}` : record.graph.name}
             selected={record.id === template?.id} disabled={dirty} onPress={() => selectTemplate(record)} />)}
           <Action theme={theme} title="加载示例流程" disabled={busy || dirty} onPress={() => selectTemplate(null, starterGraph)} />
           <Action theme={theme} title="新建空白流程" disabled={busy || dirty} onPress={() => selectTemplate(null)} />
@@ -409,19 +454,22 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         </Row>}
         <Row>
           <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 21, fontWeight: "700", flexGrow: 1 }}>{draft.name}</Text>
-          <Action theme={theme} title={managed ? "登记并执行" : template && !dirty ? "运行流程" : "保存并运行"} selected
-            disabled={busy || (callbackOnly && !parent) || (managed ? dirty || !roundKey.trim() || (snapshot.data?.requiresArtifact && !artifactInput.trim()) : !parent)} onPress={() => void perform(startDraft)} />
-          <Action theme={theme} title={projectTemplate ? "另存为工作区模板" : "保存模板"} disabled={busy}
+          <Action theme={theme} title={managed ? "登记并执行" : "启动已保存流程"} selected
+            disabled={busy || dirty || !template || !!template.draft || (callbackOnly && !parent) || (managed && (!roundKey.trim() || (snapshot.data?.requiresArtifact && !artifactInput.trim())))}
+            onPress={() => void perform(startDraft)} />
+          <Action theme={theme} title={projectTemplate ? "另存为工作区模板" : template?.draft ? "审核并保存模板" : "保存模板"} disabled={busy}
             onPress={() => void perform(async () => { await saveDraft(); })} />
           {dirty && <Action theme={theme} title="放弃本次编辑" onPress={() => selectTemplate(template, () => draftStart.current)} />}
         </Row>
-        {parent ? <Row>
+        {!managed && !callbackOnly && <Action theme={theme} title="独立运行 · 不关联回调会话"
+          selected={independent} onPress={() => setIndependent(!independent)} />}
+        {parent && !independent ? <Row>
           <Label theme={theme} muted>{managed || callbackOnly ? `回调至 ${parent.title}` : parent.title}</Label>
           {(managed || parents.length > 1) && <Action theme={theme} title="切换父 Agent" onPress={() => setShowParents(!showParents)} />}
         </Row> : callbackOnly ? <Label theme={theme} muted>请先打开接收回调的主会话。</Label> : managed ? <Row>
           <Label theme={theme} muted>回调保存至轮次摘要</Label>
           {parents.length > 0 && <Action theme={theme} title="选择回调会话" onPress={() => setShowParents(!showParents)} />}
-        </Row> : <Label theme={theme} muted>在当前工作区打开一个会话，再运行流程。</Label>}
+        </Row> : <Label theme={theme} muted>独立运行须为所有执行角色指定模型。</Label>}
         {managed && <>
           <Field theme={theme} label="设计轮次编号" value={roundKey} onChangeText={setRoundKey} placeholder="例如 Nexum-DDR11" />
           {snapshot.data?.requiresArtifact && <Field theme={theme} label="候选源包路径" value={artifactInput} onChangeText={setArtifactInput} />}
@@ -431,16 +479,34 @@ export function Panel({ theme, layout, workspaceId, host, tab, navigation }: Plu
         <Row><Action theme={theme} title={showInputs ? "收起本次输入" : "指定本次输入"} onPress={() => setShowInputs(!showInputs)} /></Row>
         {showInputs && <Field theme={theme} label="额外冻结输入，每行一个工作区内的文件路径" multiline
           value={extraInputs} onChangeText={setExtraInputs} />}
-        <CanvasEditor key={draft.id} theme={theme} graph={draft} change={changeDraft} />
+        <TeamSetup key={draft.id} theme={theme} graph={draft} change={changeDraft} />
+        <CanvasEditor key={draft.id} theme={theme} graph={draft} change={changeDraft} workspaceId={workspaceId} />
       </>}
       {tabState.section === "detail" && <>
         {currentRun
-          ? <RunDetail key={currentRun.id} theme={theme} workspaceId={currentRun.workspaceId ?? workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []}
-            deliveries={snapshot.data?.deliveries.filter((entry) => entry.source === "run" && entry.sourceId === currentRun.id)}
+          ? <RunDetail key={`${currentRun.id}:${manager.nodeId ?? ""}`} theme={theme} workspaceId={currentRun.workspaceId ?? workspaceId} navigation={navigation} run={currentRun} jobs={snapshot.data?.jobs ?? []}
+            initialNodeId={manager.nodeId} deliveries={snapshot.data?.deliveries.filter((entry) => entry.source === "run" && entry.sourceId === currentRun.id)}
             recipients={currentRun.workspaceId && currentRun.workspaceId !== workspaceId ? [] : snapshot.data?.parents} />
-          : <Label theme={theme} muted>{snapshot.isPending ? "正在读取运行…" : "该运行已不可用。"}</Label>}
+          : chosenBatch ? <BatchDetail key={chosenBatch.batchId} theme={theme} workspaceId={workspaceId} batch={chosenBatch}
+            recipients={parents} delivery={snapshot.data?.deliveries.find((entry) => entry.sourceId === chosenBatch.batchId)} />
+            : manager.agentId ? (manager.workspaceId === workspaceId
+              ? <AgentFlows key={manager.agentId} theme={theme} workspaceId={workspaceId} agentId={manager.agentId} navigation={navigation} data={snapshot.data} />
+              : <LinkedAgentFlows key={manager.agentId} theme={theme} workspaceId={manager.workspaceId} agentId={manager.agentId} navigation={navigation} hostId={host.id} />)
+              : <Label theme={theme} muted>从会话列表或看板选择一个流程。</Label>}
       </>}
       {tabState.section === "knowledge" && <KnowledgePanel theme={theme} workspaceId={workspaceId} />}
-    </ScrollView>
+      </ScrollView>
+      {tabState.section === "detail" && (!layout.compact || compactSessions) && <ScrollView style={{
+        width: layout.compact ? undefined : 232, maxHeight: layout.compact ? 240 : undefined,
+        backgroundColor: theme.colors.surface1, borderRadius: 8, flexGrow: 0,
+      }} contentContainerStyle={{ gap: 4, padding: 9 }}>
+        <AgentRail theme={theme} host={host.id} workspaceId={workspaceId} selected={manager.agentId}
+          choose={(agentId, owner) => {
+            setManager({ workspaceId: owner, agentId }); setCompactSessions(false);
+            setTabState({ ...tabState, section: "detail", runId: null });
+          }} />
+      </ScrollView>}
+      </View>}
+    </View>
   );
 }

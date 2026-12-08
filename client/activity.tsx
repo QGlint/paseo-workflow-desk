@@ -1,9 +1,9 @@
 import { useAgent, useAgents, usePaseo, useWorkspace, type AgentRef, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Text, View } from "react-native";
-import type { Graph, RunNode } from "../shared/contracts.ts";
+import { useCallback, useEffect, useState } from "react";
+import { View } from "react-native";
+import type { Graph, RunNode, WorkspaceState } from "../shared/contracts.ts";
 import { GraphCanvas, type CardDetail } from "./canvas.tsx";
-import { Action, Box, Label, Row } from "./ui.tsx";
+import { Action, Label, Row, statusText } from "./ui.tsx";
 
 type Theme = PluginWorkspacePanelProps["theme"];
 type NativeWork = { id: string; title: string; status: RunNode["status"]; label: string; result: string };
@@ -19,6 +19,7 @@ type Activity = {
   latest: string;
   backgroundCount: number;
   native: NativeWork[];
+  stamp: string;
 };
 
 function brief(text: string | undefined, length: number) {
@@ -27,8 +28,8 @@ function brief(text: string | undefined, length: number) {
 
 function ObserveAgent({ agent, report }: { agent: AgentRef; report: (id: string, activity: Activity) => void }) {
   const paseo = usePaseo();
-  const snapshot = useAgent(agent, ({ title, status, attentionReason, provider, workspaceId, backgroundWork }) => ({
-    title, status, attentionReason, provider, workspaceId, backgroundCount: backgroundWork.count,
+  const snapshot = useAgent(agent, ({ title, status, attentionReason, provider, workspaceId, backgroundWork, lastActivityAt }) => ({
+    title, status, attentionReason, provider, workspaceId, stamp: String(lastActivityAt ?? ""), backgroundCount: backgroundWork.count,
   }));
   const workspace = useWorkspace(snapshot?.workspaceId ?? "", ({ title, name }) => title || name);
   const [last, setLast] = useState<{ task: string; latest: string; current: string; native: NativeWork[] }>({
@@ -96,139 +97,148 @@ function ObserveAgent({ agent, report }: { agent: AgentRef; report: (id: string,
                 : snapshot.attentionReason === "finished" ? ["passed", "轮次完成"] : ["pending", "空闲"];
     report(agent.id, {
       title: snapshot.title || agent.id, provider: snapshot.provider, workspaceId: snapshot.workspaceId, workspace: workspace || snapshot.workspaceId,
-      status, stateLabel, ...last, backgroundCount: snapshot.backgroundCount,
+      status, stateLabel, ...last, stamp: snapshot.stamp, backgroundCount: snapshot.backgroundCount,
       current: snapshot.status === "running" ? last.current : "",
     });
   }, [agent.id, last, report, snapshot, workspace]);
   return null;
 }
 
-export function ActivityBoard({ theme, hostId, workspaceId, preferredAgent, navigation, onRoot, renderFlows }: {
-  theme: Theme; hostId: string; workspaceId: string; preferredAgent?: string;
-  navigation?: PluginWorkspacePanelProps["navigation"]; onRoot: (id: string) => void;
-  renderFlows: (agentId: string, workspaceId: string) => ReactNode;
+type BoardFilter = "pending" | "recent" | "all";
+type Target = { agentId?: string; runId?: string; batchId?: string; nodeId?: string };
+type BoardCard = Target & { key: string; title: string; status: RunNode["status"]; badge: string; stamp: string; parent?: string;
+  summary?: string; eyebrow?: string };
+type Group = { head: BoardCard; children: BoardCard[]; waiting: boolean; dependencies?: Graph["lines"] };
+const live = new Set(["running", "paused", "review", "canceling"]);
+
+export function ActivityBoard({ theme, hostId, workspaceId, navigation, data, filter, onFilter, read, mark, onOpen, onDraft }: {
+  theme: Theme; hostId: string; workspaceId: string; navigation?: PluginWorkspacePanelProps["navigation"]; data?: WorkspaceState;
+  filter: BoardFilter; onFilter(filter: BoardFilter): void; read: Record<string, string>; mark(key: string, stamp: string): void;
+  onOpen(target: Target): void; onDraft(agentId: string): void;
 }) {
-  const roots = useAgents({ hosts: [hostId], where: (agent) =>
-    agent.workspaceId === workspaceId && !agent.background && !agent.parentAgentId, orderBy: ["lastActivityAt", "desc"] });
-  const families = useAgents({ hosts: [hostId],
-    groupBy: (agent) => agent.parentAgentId ?? "root", orderBy: ["createdAt", "asc"] });
-  const preferred = useAgent(preferredAgent ?? "", (agent) => agent.ref);
-  const preferredRoot = useMemo(() => {
-    if (!preferred) return undefined;
-    const parents = new Map(families.filter((family) => family.key !== "root")
-      .flatMap((family) => family.items.map(({ id }) => [id, family.key] as const)));
-    const seen = new Set<string>();
-    let id = preferred.id;
-    while (parents.has(id) && !seen.has(id)) { seen.add(id); id = parents.get(id)!; }
-    return families.find((family) => family.key === "root")?.items.find((item) => item.id === id) ?? preferred;
-  }, [families, preferred]);
-  const [rootId, setRoot] = useState("");
-  const [focus, setFocus] = useState("");
-  const [showRoots, setShowRoots] = useState(false);
+  const agents = useAgents({ hosts: [hostId], where: ({ background }) => !background, groupBy: ({ parentAgentId }) => parentAgentId ?? "",
+    orderBy: ["lastActivityAt", "desc"] });
+  const roots = useAgents({ hosts: [hostId], where: ({ workspaceId: owner, background, parentAgentId }) =>
+    owner === workspaceId && !background && !parentAgentId, orderBy: ["lastActivityAt", "desc"],
+    groupBy: ({ ref, title, lastActivityAt }) => ({ key: `${ref.id}:${String(lastActivityAt ?? "")}`, title: title ?? "会话" }) });
+  const working = new Set(useAgents({ hosts: [hostId], where: ({ status, attentionReason, backgroundWork }) =>
+    status === "running" || status === "initializing" || attentionReason === "permission" || backgroundWork.count > 0 }).map(({ id }) => id));
   const [updates, setUpdates] = useState<Record<string, Activity>>({});
-  const root = roots.find(({ id }) => id === rootId) ?? preferredRoot ?? roots[0];
-  const tree = useMemo(() => {
-    const seen = new Set<string>();
-    const graph: Graph = { id: "agent-activity", mode: "mode1", name: "会话活动", nodes: [], lines: [] };
-    const agents: AgentRef[] = [];
-    if (!root) return { agents, graph };
-    const children = new Map(families.map((group) => [group.key, group.items]));
-    const lanes = new Map<number, number>();
-    const queue: { agent: AgentRef; level: number; parent?: string }[] = [{ agent: root, level: 0 }];
-    for (const { agent, level, parent } of queue) {
+  const report = useCallback((id: string, activity: Activity) => setUpdates((old) => ({ ...old, [id]: activity })), []);
+  const ancestry = new Map(agents.map(({ key, items }) => [key, items]));
+  const refs = new Map(agents.flatMap(({ items }) => items.map((agent) => [agent.id, agent] as const)));
+  const known = new Set((data?.runs ?? []).flatMap(({ parentId }) => parentId ? [parentId] : []));
+  const covered = new Set((data?.runs ?? []).flatMap(({ nodes }) => nodes.flatMap(({ attempts }) =>
+    attempts.flatMap(({ agentId }) => agentId ? [agentId] : []))));
+  const graph: Graph = { id: "workflow-board", name: "看板", mode: "mode1", nodes: [], lines: [] };
+  const owners = new Set<string>();
+  const cards = new Map<string, CardDetail>();
+  const targets = new Map<string, Target>();
+
+  function fromAgent(ref: AgentRef, key: string, qualifier: string): BoardCard {
+    const item = updates[ref.id];
+    return { key, agentId: ref.id, title: item?.title ?? "会话", status: item?.status ?? "pending",
+      badge: item?.stateLabel ?? "会话", stamp: item?.stamp ?? "", summary: item?.current || item?.latest || item?.task, eyebrow: qualifier };
+  }
+  const groups: Group[] = (data?.runs ?? []).map((run) => {
+    const status = ({ running: "running", paused: "approval", review: "review", canceling: "running", completed: "passed",
+      failed: "failed", canceled: "canceled", historical: "passed" } as const)[run.status];
+    const head: BoardCard = { key: `run:${run.id}`, runId: run.id, agentId: run.parentId ?? undefined, title: run.template.graph.name,
+      status, badge: statusText[run.status], stamp: run.updatedAt, eyebrow: "群流程",
+      summary: `${run.nodes.filter(({ status }) => status === "passed").length}/${run.nodes.length} 节点通过` };
+    const children: BoardCard[] = (run.template.graph.teams ?? []).map((team) => {
+      const members = run.nodes.filter(({ id }) => run.template.graph.nodes.find((node) => node.id === id)?.data.teamId === team.id);
+      const state = members.find(({ status }) => ["approval", "review", "failed", "running", "dispatching"].includes(status))?.status
+        ?? (members.length && members.every(({ status }) => status === "passed") ? "passed" : "pending");
+      return { key: `${head.key}:team:${team.id}`, parent: team.parentId ? `${head.key}:team:${team.parentId}` : undefined,
+        runId: run.id, title: team.name, status: state, badge: statusText[state], stamp: run.updatedAt, eyebrow: "子团队",
+        summary: `${members.length} 个直接节点` };
+    });
+    children.push(...run.nodes.filter((node) => !["start", "end"].includes(run.template.graph.nodes.find(({ id }) => id === node.id)?.kind ?? "")).map((node) => {
+      const agentId = node.attempts.at(-1)?.agentId;
+      const definition = run.template.graph.nodes.find(({ id }) => id === node.id);
+      const team = run.template.graph.teams?.find(({ id }) => id === definition?.data.teamId)?.name;
+      return { key: `${head.key}:${node.id}`, parent: definition?.data.teamId ? `${head.key}:team:${definition.data.teamId}` : undefined,
+        runId: run.id, nodeId: node.id, agentId, title: definition?.data.label ?? node.id,
+        status: node.status, badge: statusText[node.status], stamp: run.updatedAt, summary: node.issue ?? node.output, eyebrow: team ?? (agentId ? "子流程" : undefined) };
+    }));
+    const visibleNodes = new Set(children.flatMap(({ nodeId }) => nodeId ? [nodeId] : []));
+    const dependencies = run.template.graph.lines.filter(({ source, target }) => visibleNodes.has(source) && visibleNodes.has(target))
+      .map((line) => ({ ...line, id: `${head.key}:dependency:${line.id}`, source: `${head.key}:${line.source}`, target: `${head.key}:${line.target}` }));
+    return { head, children, waiting: live.has(run.status), dependencies };
+  });
+  for (const batch of data?.batches ?? []) {
+    const status = batch.status === "sent" ? "passed" : batch.status === "review" ? "review" : "running";
+    const head: BoardCard = { key: `batch:${batch.batchId}`, batchId: batch.batchId, agentId: batch.recipient, title: batch.label,
+      status, badge: statusText[status], stamp: batch.createdAt, eyebrow: "外部批次",
+      summary: `${batch.members.filter(({ result }) => result).length}/${batch.members.length} 份回执` };
+    groups.push({ head, children: [], waiting: status !== "passed" });
+  }
+  for (const { key, title, items: [root] } of roots) {
+    if (!root) continue;
+    if (covered.has(root.id)) continue;
+    const head = fromAgent(root, `agent:${root.id}`, "主会话");
+    if (!head.stamp) head.stamp = key.slice(root.id.length + 1);
+    if (!updates[root.id] && title) head.title = title;
+    const children: BoardCard[] = [];
+    const queue = (ancestry.get(root.id) ?? []).map((agent) => ({ agent, parent: head.key }));
+    const seen = new Set([root.id]);
+    for (const { agent, parent } of queue) {
       if (seen.has(agent.id)) continue;
       seen.add(agent.id);
-      agents.push(agent);
-      const row = lanes.get(level) ?? 0;
-      lanes.set(level, row + 1);
-      graph.nodes.push({ id: agent.id, kind: "agent", data: { label: agent.id }, position: { x: level * 260, y: row * 112 + 46 } });
-      if (parent) graph.lines.push({ id: agent.id, source: parent, target: agent.id, sourceHandle: "flow-out", targetHandle: "flow-in" });
-      for (const child of children.get(agent.id) ?? []) queue.push({ agent: child, level: level + 1, parent: agent.id });
+      const visible = !covered.has(agent.id);
+      if (visible) children.push({ ...fromAgent(agent, `agent:${agent.id}`, "子代理"), parent });
+      queue.push(...(ancestry.get(agent.id) ?? []).map((child) => ({ agent: child, parent: visible ? `agent:${agent.id}` : parent })));
     }
-    return { agents, graph };
-  }, [families, root]);
-  const report = useCallback((id: string, activity: Activity) => {
-    setUpdates((old) => ({ ...old, [id]: activity }));
-  }, []);
-  useEffect(() => {
-    const visible = new Set(tree.agents.map(({ id }) => id));
-    setUpdates((old) => {
-      const entries = Object.entries(old);
-      const retained = entries.filter(([id]) => visible.has(id));
-      return retained.length === entries.length ? old : Object.fromEntries(retained);
+    if (known.has(root.id) && !children.length && !working.has(root.id)) continue;
+    for (const card of [head, ...children]) {
+      if (!card.agentId) continue;
+      for (const native of updates[card.agentId]?.native ?? []) children.push({ key: native.id, parent: card.key, agentId: card.agentId,
+        title: native.title, stamp: card.stamp, status: native.status, badge: native.label, summary: native.result, eyebrow: "内置子代理" });
+    }
+    const waiting = [head, ...children].some(({ status, agentId }) => (agentId && working.has(agentId))
+      || ["dispatching", "running", "approval", "review"].includes(status));
+    groups.push({ head, children, waiting });
+  }
+  groups.sort((a, b) => b.head.stamp.localeCompare(a.head.stamp));
+  const visible = filter === "recent" ? groups.slice(0, 10) : filter === "pending" ? groups.filter(({ waiting }) => waiting) : groups;
+  let y = 0;
+  for (const { head, children, dependencies } of visible) {
+    function append(card: BoardCard, x: number, row: number) {
+      if (card.agentId) owners.add(card.agentId);
+      graph.nodes.push({ id: card.key, kind: "agent", data: { label: card.title }, position: { x, y: row } });
+      targets.set(card.key, card);
+      const actions: NonNullable<CardDetail["actions"]> = [];
+      if (card.agentId && navigation) actions.push({ title: "会话", press: () => navigation.openAgent({ agentId: card.agentId!, serverId: hostId }) });
+      actions.push({ title: "打开流程", press: () => onOpen(card) });
+      const unread = Boolean(card.stamp && read[card.key] !== card.stamp);
+      if (unread) actions.push({ title: "标为已读", press: () => mark(card.key, card.stamp) });
+      if (card.agentId && !card.runId && !card.batchId && !card.key.startsWith("provider:")) actions.push({ title: "草稿", press: () => onDraft(card.agentId!) });
+      cards.set(card.key, { ...card, actions, eyebrow: [unread ? "未读" : "", card.eyebrow].filter(Boolean).join(" · ") });
+    }
+    append(head, 0, y);
+    children.forEach((child, index) => {
+      append(child, 250 + (index % 4) * 230, y + Math.floor(index / 4) * 112);
+      graph.lines.push({ id: child.key, source: child.parent ?? head.key, target: child.key,
+        sourceHandle: dependencies ? "group-out" : "flow-out", targetHandle: dependencies ? "group-in" : "flow-in" });
     });
-  }, [tree.agents]);
-  const graph = { ...tree.graph, nodes: tree.graph.nodes.map((node) => ({
-    ...node, data: { label: updates[node.id]?.title ?? (node.id === root?.id ? "主会话" : "子代理") },
-  })), lines: [...tree.graph.lines] };
-  const cards = new Map<string, CardDetail>();
-  const nativeDetails = new Map<string, { agentId: string; work: NativeWork }>();
-  const columnCounts = new Map<number, number>();
-  for (const node of graph.nodes) {
-    const column = node.position?.x ?? 0;
-    columnCounts.set(column, (columnCounts.get(column) ?? 0) + 1);
+    if (dependencies) graph.lines.push(...dependencies);
+    y += Math.max(1, Math.ceil(children.length / 4)) * 112 + 34;
   }
-  for (const agent of tree.agents) {
-    const activity = updates[agent.id];
-    if (!activity) continue;
-    cards.set(agent.id, { badge: activity.stateLabel, status: activity.status,
-      summary: activity.current || activity.latest || activity.task,
-      eyebrow: agent.id === root?.id ? "主会话" : activity.workspaceId !== workspaceId ? activity.workspace : "子代理" });
-    const column = (tree.graph.nodes.find(({ id }) => id === agent.id)?.position?.x ?? 0) + 260;
-    for (const work of activity.native) {
-      const row = columnCounts.get(column) ?? 0;
-      columnCounts.set(column, row + 1);
-      graph.nodes.push({ id: work.id, kind: "agent", data: { label: work.title }, position: { x: column, y: row * 112 + 46 } });
-      graph.lines.push({ id: work.id, source: agent.id, target: work.id, sourceHandle: "flow-out", targetHandle: "flow-in" });
-      nativeDetails.set(work.id, { agentId: agent.id, work });
-      cards.set(work.id, { badge: work.label, status: work.status, eyebrow: "内置子代理", summary: work.result });
-    }
-  }
-  const preferredFocus = focus || preferredAgent;
-  const selected = graph.nodes.some(({ id }) => id === preferredFocus) ? preferredFocus : root?.id;
-  const detail = selected ? updates[selected] : undefined;
-  const nativeDetail = selected ? nativeDetails.get(selected) : undefined;
+  const ownerKey = [...owners].sort().join(" ");
   useEffect(() => {
-    if (!root) return;
-    if (!rootId && !preferredRoot) setRoot(root.id);
-    onRoot(root.id);
-  }, [onRoot, preferredRoot, root, rootId]);
-
-  return <View style={{ gap: 12 }}>
-    {tree.agents.map((agent) => <ObserveAgent key={agent.key} agent={agent} report={report} />)}
-    {root && roots.length > 1 && <Row>
-      <Action theme={theme} title={showRoots ? "收起会话" : "切换主会话"} onPress={() => setShowRoots(!showRoots)} />
-      {showRoots && roots.map((agent) => <AgentChoice key={agent.key} agent={agent} theme={theme}
-        selected={agent.id === root.id} onChoose={() => { setRoot(agent.id); setFocus(""); setShowRoots(false); }} />)}
-    </Row>}
-    {!root ? <Label theme={theme} muted>在当前工作区打开一个会话，画板会显示它的活动。</Label> :
-      <GraphCanvas theme={theme} graph={graph} selected={selected ?? null} select={setFocus} cards={cards} />}
-    {selected && detail && renderFlows(selected, detail.workspaceId)}
-    {nativeDetail && <Box theme={theme}>
-      <Row>
-        <Label theme={theme} strong>{nativeDetail.work.title}</Label>
-        <Label theme={theme} muted>{nativeDetail.work.label}</Label>
-        {navigation && <Action theme={theme} title="打开所属会话"
-          onPress={() => navigation.openAgent({ agentId: nativeDetail.agentId, serverId: hostId })} />}
-      </Row>
-      {nativeDetail.work.result && <Text selectable style={{ color: theme.colors.foreground }}>{nativeDetail.work.result}</Text>}
-    </Box>}
-    {selected && detail && <Box theme={theme}>
-      <Row>
-        <Label theme={theme} strong>{detail.title}</Label>
-        <Label theme={theme} muted>{detail.stateLabel} · {detail.provider}</Label>
-        {detail.workspaceId !== workspaceId && <Label theme={theme} muted>{detail.workspace}</Label>}
-        {navigation && <Action theme={theme} title="打开原生会话" onPress={() => navigation.openAgent({ agentId: selected, serverId: hostId })} />}
-      </Row>
-      {detail.task && <Text selectable style={{ color: theme.colors.foregroundMuted }}>{detail.task}</Text>}
-      {detail.current && <Label theme={theme}>正在调用 {detail.current}</Label>}
-      {detail.backgroundCount > 0 && <Label theme={theme} muted>后台工作 {detail.backgroundCount} 项</Label>}
-      {detail.latest && <Text selectable style={{ color: theme.colors.foreground }}>{detail.latest}</Text>}
-    </Box>}
+    const observed = new Set(ownerKey.split(" "));
+    setUpdates((previous) => {
+      const entries = Object.entries(previous).filter(([id]) => observed.has(id));
+      return entries.length === Object.keys(previous).length ? previous : Object.fromEntries(entries);
+    });
+  }, [ownerKey]);
+  return <View style={{ flex: 1, minHeight: 0, gap: 10 }}>
+    {[...owners].map((id) => refs.get(id)).filter((ref): ref is AgentRef => !!ref)
+      .map((agent) => <ObserveAgent key={agent.key} agent={agent} report={report} />)}
+    <Row>{([["pending", "未完成"], ["recent", "最近 10 个"], ["all", "全部"]] as const).map(([key, title]) =>
+      <Action key={key} theme={theme} title={title} selected={filter === key} onPress={() => onFilter(key)} />)}</Row>
+    {!visible.length ? <Label theme={theme} muted>此筛选下没有流程。</Label> :
+      <GraphCanvas theme={theme} graph={graph} selected={null} select={(id) => { const target = targets.get(id); if (target) onOpen(target); }} cards={cards} fill />}
   </View>;
-}
-
-function AgentChoice({ agent, theme, onChoose, selected }: { agent: AgentRef; theme: Theme; onChoose: () => void; selected: boolean }) {
-  const title = useAgent(agent, (snapshot) => snapshot.title);
-  return <Action theme={theme} title={title || agent.id} selected={selected} onPress={onChoose} />;
 }

@@ -1,8 +1,8 @@
-import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { normalizeLegacyNodes } from "../shared/legacy-nodes.js";
-import { useMemo, useRef, useState } from "react";
-import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
-import { graphSchema, type Graph, type GraphLine, type GraphNode, type RunNode } from "../shared/contracts.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { PanResponder, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { graphSchema, rolesList, roleSave, type Graph, type GraphLine, type GraphNode, type RunNode, type Role } from "../shared/contracts.ts";
 import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
 
 const CARD_WIDTH = 164;
@@ -10,6 +10,11 @@ const CARD_HEIGHT = 84;
 const PADDING = 24;
 const kinds: Record<string, string> = { start: "启动", end: "结束", step: "阶段", agent: "角色", parent: "父角色", task: "上下文", command: "命令", external: "外部作业", join: "汇合门禁", approval: "人工审批", pause: "人工审批", proxy: "角色别名" };
 type Point = { x: number; y: number };
+type CanvasWheel = { deltaY: number; ctrlKey: boolean; metaKey: boolean; preventDefault(): void };
+type WheelTarget = {
+  addEventListener(name: "wheel", listener: (event: CanvasWheel) => void, options: { passive: boolean }): void;
+  removeEventListener(name: "wheel", listener: (event: CanvasWheel) => void): void;
+};
 type Routing = "always" | "pass" | "fail" | "context";
 const edgeLabels: Record<Routing, string> = { always: "流程", pass: "通过", fail: "失败", context: "上下文" };
 
@@ -59,7 +64,9 @@ export function parseGraph(input: string): Graph {
   const record = value?.graph ?? value?.template?.graph ?? value?.template ?? value;
   return graphSchema.parse({
     ...record,
-    nodes: normalizeLegacyNodes(record?.nodes),
+    nodes: normalizeLegacyNodes(record?.nodes).map((node: GraphNode) => ({ ...node, data: {
+      ...node.data, provider: node.data?.provider || undefined, model: node.data?.model || undefined,
+    } })),
     id: record?.id || newId(),
     lines: Array.isArray(record?.lines) ? record.lines.map((edge: GraphLine) => ({
       ...edge, id: edge.id || newId(), condition: edge.condition || undefined,
@@ -67,7 +74,8 @@ export function parseGraph(input: string): Graph {
   });
 }
 
-export type CardDetail = { badge?: string; status?: RunNode["status"]; eyebrow?: string; summary?: string };
+export type CardDetail = { badge?: string; status?: RunNode["status"]; eyebrow?: string; summary?: string;
+  actions?: { title: string; press(): void }[] };
 function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, onMove }: {
   theme: PluginSurfaceProps["theme"]; node: GraphNode; point: Point; zoom: number; selected: boolean;
   status?: RunNode["status"]; card?: CardDetail; onSelect(): void; onMove?: (point: Point) => void;
@@ -99,6 +107,7 @@ function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, 
         position: "absolute", left: point.x * zoom + delta.x, top: point.y * zoom + delta.y,
         width: CARD_WIDTH * zoom, height: CARD_HEIGHT * zoom, borderRadius: 7,
         borderWidth: selected ? 2 : 1, borderColor: selected ? theme.colors.accent : theme.colors.border,
+        borderLeftWidth: card?.actions?.length ? 3 : undefined, borderLeftColor: card?.actions?.length ? statusColor : undefined,
         backgroundColor: theme.colors.surface1, zIndex: selected ? 2 : 1,
       }}
     >
@@ -115,16 +124,23 @@ function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, 
         <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13 * zoom, fontWeight: "700" }}>{node.data.label}</Text>
         {card?.summary && <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11 * zoom }}>{card.summary}</Text>}
       </Pressable>
+      {!!card?.actions?.length && <View style={{ flexDirection: "row", paddingHorizontal: 7 * zoom, paddingBottom: 5 * zoom, gap: 6 * zoom }}>
+        {card.actions.map(({ title, press }) => <Pressable key={title} accessibilityRole="button" accessibilityLabel={`${node.data.label} · ${title}`} onPress={press}>
+          <Text style={{ color: theme.colors.accent, fontSize: 10 * zoom, fontWeight: "600" }}>{title}</Text>
+        </Pressable>)}
+      </View>}
     </View>
   );
 }
 
-export function GraphCanvas({ theme, graph, selected, select, move, states, cards }: {
+export function GraphCanvas({ theme, graph, selected, select, move, states, cards, fill }: {
   theme: PluginSurfaceProps["theme"]; graph: Graph; selected: string | null; select(id: string): void;
-  move?: (id: string, point: Point) => void; states?: Map<string, RunNode["status"]>; cards?: Map<string, CardDetail>;
+  move?: (id: string, point: Point) => void; states?: Map<string, RunNode["status"]>; cards?: Map<string, CardDetail>; fill?: boolean;
 }) {
   const [manualZoom, setManualZoom] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const viewport = useRef<View>(null);
   const positions = graph.nodes.map(nodePosition);
   const origin = {
     x: Math.min(...positions.map((point) => point.x), ...(move || !positions.length ? [0] : [])) - PADDING,
@@ -137,15 +153,29 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
   const height = Math.max(245, ...positions.map((point) => point.y - origin.y + CARD_HEIGHT + PADDING));
   const fit = !move && viewportWidth ? Math.max(.62, Math.min(1, (viewportWidth - 3) / width)) : 1;
   const zoom = manualZoom ?? fit;
+  useEffect(() => {
+    if (Platform.OS !== "web" || !viewport.current) return;
+    const element = viewport.current as unknown as WheelTarget;
+    if (typeof element.addEventListener !== "function") return;
+    function wheel(event: CanvasWheel) {
+      if (!event.deltaY || (!fill && !event.ctrlKey && !event.metaKey)) return;
+      event.preventDefault();
+      setManualZoom((current) => Math.max(.4, Math.min(2, (current ?? fit) * (event.deltaY > 0 ? .92 : 1.087))));
+    }
+    element.addEventListener("wheel", wheel, { passive: false });
+    return () => element.removeEventListener("wheel", wheel);
+  }, [fill, fit]);
   return (
-    <View style={{ gap: 8 }} onLayout={({ nativeEvent }) => setViewportWidth(nativeEvent.layout.width)}>
-      <Row>
+    <View ref={viewport} style={{ gap: 8, flex: fill ? 1 : undefined, minHeight: 0 }} onLayout={({ nativeEvent }) => {
+      setViewportWidth(nativeEvent.layout.width); setViewportHeight(nativeEvent.layout.height);
+    }}>
+      {!fill && <Row>
         <Action theme={theme} title="缩小" onPress={() => setManualZoom(Math.max(.55, zoom - .15))} />
         <Label theme={theme} muted>{Math.round(zoom * 100)}%</Label>
         <Action theme={theme} title="放大" onPress={() => setManualZoom(Math.min(1.6, zoom + .15))} />
-      </Row>
-      <ScrollView horizontal nestedScrollEnabled style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
-        <ScrollView nestedScrollEnabled style={{ height: Math.min(440, Math.max(250, height * zoom)), width: width * zoom }}>
+      </Row>}
+      <ScrollView horizontal nestedScrollEnabled style={{ flex: fill ? 1 : undefined, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
+        <ScrollView nestedScrollEnabled style={{ height: fill ? Math.max(1, viewportHeight - 2) : Math.min(440, Math.max(250, height * zoom)), width: width * zoom }}>
           <View style={{ width: width * zoom, height: height * zoom }}>
             {graph.lines.map((edge) => {
               const from = plotted.get(edge.source), to = plotted.get(edge.target);
@@ -160,13 +190,14 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
               const dy = targetY - y;
               const length = Math.hypot(dx, dy);
               const angle = Math.atan2(dy, dx);
-              const color = edge.condition?.type === "fail" ? theme.colors.statusDanger :
+              const grouping = edge.sourceHandle === "group-out";
+              const color = grouping ? theme.colors.border : edge.condition?.type === "fail" ? theme.colors.statusDanger :
                 edge.condition?.type === "pass" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
               return <View pointerEvents="none" key={edge.id} style={{
                 position: "absolute", left: x + (dx - length) / 2, top: y + dy / 2,
-                width: length, height: 2, backgroundColor: color, transform: [{ rotate: `${angle}rad` }],
-              }}><View style={{ position: "absolute", right: 0, top: -3, width: 7, height: 7,
-                borderTopWidth: 2, borderRightWidth: 2, borderColor: color, transform: [{ rotate: "45deg" }] }} /></View>;
+                width: length, height: grouping ? 1 : 2, backgroundColor: color, transform: [{ rotate: `${angle}rad` }],
+              }}>{!grouping && <View style={{ position: "absolute", right: 0, top: -3, width: 7, height: 7,
+                borderTopWidth: 2, borderRightWidth: 2, borderColor: color, transform: [{ rotate: "45deg" }] }} />}</View>;
             })}
             {graph.nodes.map((node) => {
               const stateId = node.kind === "proxy" ? node.proxySourceId ?? node.id : node.id;
@@ -182,7 +213,52 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
   );
 }
 
-export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfaceProps["theme"]; graph: Graph; change(graph: Graph): void }) {
+function RoleEditor({ theme, workspaceId, node, apply }: { theme: PluginSurfaceProps["theme"]; workspaceId: string;
+  node: GraphNode; apply(data: GraphNode["data"]): void }) {
+  const list = useRpc(rolesList);
+  const save = useRpc(roleSave);
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [name, setName] = useState(node.data.label);
+  const [problem, setProblem] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void list({ workspaceId }).then((value) => { if (current) setRoles(value); },
+      (error) => { if (current) setProblem(errorText(error)); });
+    return () => { current = false; };
+  }, [workspaceId, list]);
+  const selected = roles.find(({ id }) => id === node.data.role?.id);
+  async function persist(revise: boolean) {
+    setBusy(true); setProblem("");
+    try {
+      const [provider, embedded] = node.data.provider?.split(/\/(.*)/s) ?? [];
+      const model = node.data.model ?? embedded;
+      const base = revise && selected ? selected : undefined;
+      const stored = await save({ workspaceId, roleId: base?.id, revision: base?.revision,
+        role: { name: name.trim(), instructions: node.data.systemPrompt ?? base?.instructions ?? "",
+          model: provider && model ? { provider, model, thinking: node.data.thinkingOptionId } : base?.model } });
+      setRoles((records) => [...records.filter(({ id }) => id !== stored.id), stored]);
+      apply({ ...node.data, systemPrompt: undefined, role: { id: stored.id, revision: stored.revision } });
+    } catch (error) { setProblem(errorText(error)); } finally { setBusy(false); }
+  }
+  return <Box theme={theme}>
+    {node.data.role && <Label theme={theme} muted>{`已引用 ${selected?.name ?? "角色"} · v${node.data.role.revision}`}</Label>}
+    <Row>{roles.map((role) => <Action key={role.id} theme={theme} title={`${role.name} · v${role.revision}`}
+      selected={node.data.role?.id === role.id && node.data.role.revision === role.revision}
+      onPress={() => apply({ ...node.data, role: { id: role.id, revision: role.revision } })} />)}</Row>
+    <Field theme={theme} label="角色库名称" value={name} onChangeText={setName} />
+    <Row>
+      <Action theme={theme} title="保存为可复用角色" disabled={busy || !name.trim()} onPress={() => void persist(false)} />
+      {selected && node.data.role?.revision === selected.revision && <Action theme={theme} title="保存新角色版本"
+        disabled={busy || !name.trim()} onPress={() => void persist(true)} />}
+      {node.data.role && <Action theme={theme} title="取消角色引用" onPress={() => apply({ ...node.data, role: undefined })} />}
+    </Row>
+    {problem && <Label theme={theme}>{problem}</Label>}
+  </Box>;
+}
+
+export function CanvasEditor({ theme, graph, change, workspaceId }: { theme: PluginSurfaceProps["theme"]; graph: Graph;
+  change(graph: Graph): void; workspaceId: string }) {
   const [selected, select] = useState<string | null>(null);
   const [source, setSource] = useState<string | null>(null);
   const [route, setRoute] = useState<Routing>("always");
@@ -255,6 +331,8 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
         {["agent", "parent", "task", "start"].includes(node.kind) && <Field theme={theme} label="任务与上下文" multiline value={node.data.content ?? ""}
           onChangeText={(content) => update(node.id, (value) => ({ ...value, data: { ...value.data, content } }))} />}
         {["agent", "parent"].includes(node.kind) && <>
+          <Field theme={theme} label="本节点追加提示词" multiline value={node.data.prompt ?? ""}
+            onChangeText={(prompt) => update(node.id, (value) => ({ ...value, data: { ...value.data, prompt } }))} />
           <Field theme={theme} label="角色指令" multiline value={node.data.systemPrompt ?? ""}
             onChangeText={(systemPrompt) => update(node.id, (value) => ({ ...value, data: { ...value.data, systemPrompt } }))} />
           <Field theme={theme} label="执行代理 Provider" value={node.data.provider ?? ""}
@@ -265,6 +343,17 @@ export function CanvasEditor({ theme, graph, change }: { theme: PluginSurfacePro
             onChangeText={(thinkingOptionId) => update(node.id, (value) => ({ ...value, data: { ...value.data, thinkingOptionId: thinkingOptionId || undefined } }))} />
           <Field theme={theme} label="复审回流重试上限" value={String(node.data.retryLimit ?? "")} keyboardType="numeric"
             onChangeText={(text) => update(node.id, (value) => ({ ...value, data: { ...value.data, retryLimit: text ? Number(text) : undefined } }))} />
+          {!!graph.teams?.length && <Row>
+            <Label theme={theme}>所属子团队</Label>
+            {graph.teams.map((team) => <Action key={team.id} theme={theme} title={team.name} selected={node.data.teamId === team.id}
+              onPress={() => update(node.id, (value) => ({ ...value, data: { ...value.data, teamId: node.data.teamId === team.id ? undefined : team.id } }))} />)}
+          </Row>}
+          <Row>{graph.nodes.filter((source) => ["agent", "parent"].includes(source.kind)
+            && graph.lines.some((line) => line.source === source.id && line.target === node.id && line.sourceHandle === "flow-out"
+              && line.condition?.type !== "fail")).map((source) => <Action theme={theme} key={source.id}
+                title={`复用 ${source.data.label} 的会话`} selected={node.data.reuseFrom === source.id}
+                onPress={() => update(node.id, (value) => ({ ...value, data: { ...value.data, reuseFrom: node.data.reuseFrom === source.id ? undefined : source.id } }))} />)}</Row>
+          <RoleEditor key={node.id} theme={theme} workspaceId={workspaceId} node={node} apply={(data) => update(node.id, (value) => ({ ...value, data }))} />
         </>}
         {node.kind === "command" && <>
           <Field theme={theme} label="命令配置名" value={node.data.command ?? ""}

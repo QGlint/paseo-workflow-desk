@@ -4,13 +4,15 @@ import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import {
   nodeIdentity, nodeMetadataKey, receiptSchema, runSchema, templateSchema,
-  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode, type Template, type Receipt,
+  type Attempt, type ExecutionSettings, type Graph, type GraphNode, type NodeIdentity, type Run, type RunNode, type Template, type Receipt, type TeamOperation,
 } from "../shared/contracts.ts";
 import { authorize, verifyCandidate } from "./acceptance.ts";
 import { effectiveReceipt, projectJob } from "../shared/receipt-outcome.ts";
 import { publishCallbackSummary } from "./callback-guard.ts";
 import { Deliveries, modelMatches, modelSelection } from "./deliveries.ts";
 import { decisionHash } from "./decisions.ts";
+import { applyRoles } from "./roles.ts";
+import { changeTeam, initialTeam, teamHandoff, teamView } from "./team.ts";
 import type { Jobs } from "./jobs.ts";
 import { evidencePath, freeze } from "./context.ts";
 import { executionGraph, feedbackFor, flowLines, isAgent, nodePrompt, orderGraph, takesEdge, validateGraph, validateRunnableGraph } from "./graph.ts";
@@ -96,14 +98,15 @@ export class Workflows {
     return listDocuments(join(scope.directory, "runs"), runSchema);
   }
 
-  async writeTemplate(scope: WorkspaceScope, graph: Graph, id?: string, revision?: number) {
+  async writeTemplate(scope: WorkspaceScope, graph: Graph, id?: string, revision?: number, draft?: true) {
     validateGraph(graph);
     const templateId = id ?? randomUUID();
     const path = documentPath(scope, "templates", templateId);
     return this.serialize(path, async () => {
       const current = await readDocument(path, templateSchema);
       if (id && (!current || revision !== current.revision)) throw new Error("模板已被修改。请重新打开模板后再保存。");
-      const updated = { id: templateId, revision: (current?.revision ?? 0) + 1, graph };
+      if (current?.draft && !draft) validateRunnableGraph(graph);
+      const updated = { id: templateId, revision: (current?.revision ?? 0) + 1, graph, draft };
       await saveDocument(path, updated);
       this.changed(scope.id);
       return updated;
@@ -112,6 +115,21 @@ export class Workflows {
 
   getRun(scope: WorkspaceScope, id: string) {
     return readDocument(documentPath(scope, "runs", id), runSchema);
+  }
+
+  team(scope: WorkspaceScope, runId: string, operation: TeamOperation,
+    actor?: { id: string; workspaceId: string | null; metadata: Readonly<Record<string, unknown>> }) {
+    return this.serialize(documentPath(scope, "runs", runId), async () => {
+      const run = await this.getRun(scope, runId);
+      if (!run) throw new Error("当前工作区没有该运行。");
+      const context = actor && await this.resolveAttempt(scope, actor);
+      if (actor && (!context || context.run.id !== runId || run.callbackOnly)) throw new Error("当前会话不能操作该团队。");
+      if (operation.action !== "status") {
+        changeTeam(run, operation, context?.node.id);
+        await this.putRun(scope, run);
+      }
+      return teamView(run, context?.node.id);
+    });
   }
 
   private async putRun(scope: WorkspaceScope, run: Run) {
@@ -142,9 +160,14 @@ export class Workflows {
           || existing.template.revision !== options.revision || JSON.stringify(existing.requestedInputs) !== JSON.stringify(requestedInputs)) throw new Error("运行请求 ID 已绑定到另一份请求。");
         return existing;
       }
-      const template = projectTemplate ?? await readDocument(documentPath(scope, "templates", options.templateId), templateSchema);
-      if (!template || template.revision !== options.revision) throw new Error("模板版本已变化，请重新选择模板。");
+      const saved = projectTemplate ?? await readDocument(documentPath(scope, "templates", options.templateId), templateSchema);
+      if (!saved || saved.revision !== options.revision) throw new Error("模板版本已变化，请重新选择模板。");
+      if (saved.draft) throw new Error("请先在模板编辑器审核并保存草稿。");
+      const template = { ...saved, graph: await applyRoles(scope, saved.graph) };
       validateRunnableGraph(template.graph);
+      if (options.callbackOnly && template.graph.nodes.some(({ data }) => data.reuseFrom)) {
+        throw new Error("隔离执行节点须使用独立会话。");
+      }
       const commandProfiles = Object.fromEntries(template.graph.nodes.flatMap((node) => {
         if (node.kind !== "command") return [];
         const name = node.data.command!;
@@ -158,7 +181,7 @@ export class Workflows {
       if (inputs.length > 32) throw new Error("一轮最多可冻结 32 个输入文件。");
       const context = frozen?.context ?? await freeze(scope.cwd, { ...template.graph, inputs });
       const agent = options.parentId ? (await paseo.agents.ref(options.parentId).refresh())?.agent : null;
-      if ((options.parentId || !frozen || options.callbackOnly || options.completionCallback)
+      if ((options.parentId || options.callbackOnly || options.completionCallback)
         && (!agent || agent.workspaceId !== scope.id || agent.archivedAt)) {
         throw new Error("请选择当前工作区的有效会话。");
       }
@@ -174,6 +197,7 @@ export class Workflows {
         thinkingOptionId: callbackModel?.thinking, callbackModel,
         template, status: "running", createdAt: timestamp, updatedAt: timestamp,
         context, requestedInputs, commandProfiles, parallelism: settings.maxConcurrent, notifications: {},
+        team: template.graph.teamTasks?.length ? initialTeam(template.graph) : undefined,
         nodes: executionGraph(template.graph).nodes.map((node) => ({ id: node.id, status: "pending", attempts: [], evidence: [] })),
       };
       await this.putRun(scope, newRun);
@@ -206,6 +230,8 @@ export class Workflows {
       if (action === "retry") {
         if (!node || !["review", "failed"].includes(node.status)) throw new Error("请选择失败或待核对节点。");
         if (current.status !== "review") throw new Error("只有待核对运行可以从指定节点重试。");
+        const retryLimit = current.template.graph.nodes.find(({ id }) => id === nodeId)?.data.retryLimit;
+        if (retryLimit !== undefined && node.attempts.length > retryLimit) throw new Error("此节点已用完计划中的重试次数。");
         const previous = node.attempts.at(-1);
         if (previous?.agentId) {
           const agent = (await paseo.agents.ref(previous.agentId).refresh())?.agent;
@@ -538,6 +564,7 @@ export class Workflows {
   private async dispatch(scope: WorkspaceScope, paseo: PaseoApi, run: Run, graph: Graph, node: GraphNode,
     state: RunNode, states: Map<string, RunNode>) {
     const agent = isAgent(node);
+    const previous = node.data.reuseFrom ? states.get(node.data.reuseFrom)?.attempts.at(-1)?.agentId : undefined;
     const attempt: Attempt = { number: state.attempts.length + 1, ...(agent ? { agentId: randomUUID() } : { jobId: randomUUID() }),
       turnId: null, dispatchTime: new Date().toISOString() };
     state.attempts.push(attempt);
@@ -554,18 +581,36 @@ export class Workflows {
         const [providerId, model] = provider.split(/\/(.*)/s);
         const thinking = node.data.thinkingOptionId ?? (provider === run.provider ? run.thinkingOptionId : undefined);
         attempt.model = { provider: providerId, model, thinking };
-        await this.putRun(scope, run);
-        await paseo.workspaces.ref(scope.id).agents.create({
+        const identity = { workspaceId: scope.id, runId: run.id, nodeId: node.id, attempt: attempt.number };
+        const stage = node.data.reuseFrom && node.data.systemPrompt ? `Stage guidance: ${node.data.systemPrompt.slice(0, 8000)}` : "";
+        const prompt = nodePrompt(graph, node, states, [handoff, stage, teamHandoff(run, node.id)].filter(Boolean).join("\n\n"));
+        if (node.data.reuseFrom) {
+          if (!previous) throw new Error("上游没有可复用的会话。");
+          const handle = paseo.agents.ref(previous);
+          const snapshot = (await handle.refresh())?.agent;
+          if (!snapshot || snapshot.status !== "idle" || snapshot.archivedAt || snapshot.workspaceId !== scope.id
+            || snapshot.activeTurn || snapshot.pendingPermissions?.length || !modelMatches(attempt.model, modelSelection(snapshot))) {
+            throw new Error("复用会话未空闲，或会话模型与本节点配置不一致。");
+          }
+          attempt.agentId = previous;
+          await this.putRun(scope, run);
+          await handle.setMetadata({ [nodeMetadataKey]: identity });
+          await handle.send(prompt, { messageId: `${run.id}:${attempt.number}:${decisionHash(node.id).slice(0, 24)}`,
+            sourceAgentId: previous, activeTurnBehavior: "queue" });
+        } else {
+          await this.putRun(scope, run);
+          await paseo.workspaces.ref(scope.id).agents.create({
           idempotencyKey: `${run.id}/${node.id}/${attempt.number}`,
           agentId: attempt.agentId, parent: run.parentId ?? undefined, background: false,
           config: { provider, modeId: !run.callbackOnly && providerId === run.provider.split("/")[0] ? run.modeId : undefined,
             thinkingOptionId: thinking },
           title: `${graph.name} · ${node.data.label}`.slice(0, 160),
-          prompt: nodePrompt(graph, node, states, handoff),
+          prompt,
           outputSchema: run.callbackOnly || run.completionCallback ? undefined : outputSchema,
           labels: { "workflow-desk-run": run.id },
-          metadata: { [nodeMetadataKey]: { workspaceId: scope.id, runId: run.id, nodeId: node.id, attempt: attempt.number } },
-        });
+          metadata: { [nodeMetadataKey]: identity },
+          });
+        }
       } else if (run.acceptance) {
         const { authorization, expected, timeoutSeconds } = await authorize(scope, this.jobs, run, node, state, states);
         await this.jobs.begin(scope, {

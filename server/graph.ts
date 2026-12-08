@@ -1,4 +1,5 @@
 import type { Graph, GraphLine, GraphNode, RunNode } from "../shared/contracts.ts";
+import { validateTeam } from "./team.ts";
 import { NODE_KINDS } from "./vendor/graph/model.js";
 import { validateFlow } from "./vendor/graph/validate.js";
 
@@ -103,6 +104,7 @@ export function orderGraph(graph: Graph): GraphNode[] {
 export function validateRunnableGraph(input: Graph): void {
   validateGraph(input);
   const graph = executionGraph(input);
+  validateTeam(graph);
   for (const node of graph.nodes) {
     if (!supported.has(node.kind) || node.data.groupId || node.data.eda === true) {
       throw new Error(`节点 ${node.data.label}（${node.kind}）需要迁移后才能运行。`);
@@ -117,10 +119,20 @@ export function validateRunnableGraph(input: Graph): void {
     throw new Error("流程需要一个启动节点和至少一个结束节点。");
   }
   const forward = flowLines(graph);
+  const reused = new Set<string>();
   const reached = reachable(start[0].id, forward);
   for (const node of orderGraph(graph)) {
     const incoming = forward.filter((edge) => edge.target === node.id);
     const outgoing = forward.filter((edge) => edge.source === node.id);
+    const previous = node.data.reuseFrom;
+    if (previous) {
+      const source = graph.nodes.find(({ id }) => id === previous);
+      if (!isAgent(node) || !source || !isAgent(source) || source.id === node.id || reused.has(previous)
+        || !incoming.some((line) => line.source === previous && line.condition?.type !== "fail")) {
+        throw new Error("复用会话必须指定直接通过的上游角色，且一个角色只能将会话交给一个后继。");
+      }
+      reused.add(previous);
+    }
     if (node.kind === "start" && incoming.length) throw new Error("启动节点不能有前置节点。");
     if (node.kind === "end" && outgoing.length) throw new Error("结束节点不能有后续节点。");
     if (!reached.has(node.id) && node.kind !== "task") throw new Error(`节点 ${node.data.label} 无法从启动节点到达。`);
@@ -162,6 +174,7 @@ export function nodePrompt(graph: Graph, node: GraphNode, states: Map<string, Ru
   });
   return [
     node.data.content || node.data.systemPrompt || node.data.label,
+    node.data.prompt?.trim(),
     context,
     inputs.length ? `Upstream summaries and evidence:\n${JSON.stringify(inputs).slice(0, 6000)}` : "",
     'Return a JSON object with verdict ("pass" or "fail"), summary, and evidence (workspace-relative file paths).',

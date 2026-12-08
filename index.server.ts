@@ -5,20 +5,23 @@ import { z } from "zod";
 import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  cancelJob, captureKnowledge, captureSchema, controlDelivery, controlRun, importLegacy, nodeIdentity, nodeMetadataKey, registerBatch,
-  preferences, readEvidence, readJob, recallKnowledge, recallSchema, reviewReceipt, roundKeySchema, saveTemplate, startRun, submitReceipt, workspaceState, workspaceUpdates,
+  cancelJob, captureKnowledge, captureSchema, controlDelivery, controlRun, createFlowDraft, graphSchema, importLegacy, nodeIdentity, nodeMetadataKey, registerBatch,
+  preferences, readEvidence, readJob, recallKnowledge, recallSchema, reviewReceipt, rolesList, roleSave, roundKeySchema, runLesson, runTeam,
+  saveTemplate, startRun, submitReceipt, teamOperation, workspaceState, workspaceUpdates,
 } from "./shared/contracts.ts";
 import { effectiveReceipt, projectJob } from "./shared/receipt-outcome.ts";
 import { listRounds, reserveRound } from "./server/acceptance.ts";
 import { CallbackGuard, requireCallbackHost, validateCallbackTemplate } from "./server/callback-guard.ts";
 import { evidencePath } from "./server/context.ts";
 import { Deliveries, modelSelection } from "./server/deliveries.ts";
+import { sessionDraft } from "./server/draft.ts";
 import { isAgent } from "./server/graph.ts";
 import { Jobs } from "./server/jobs.ts";
 import { WorkspaceKnowledge } from "./server/knowledge.ts";
 import { importLegacyWorkspace } from "./server/migration.ts";
 import { batchRequest, ProjectBatches } from "./server/project-batches.ts";
 import { projectProfile, type ProjectProfile } from "./server/projects.ts";
+import { listRoles, saveRole } from "./server/roles.ts";
 import { scopeForDirectory, workspaceScope, type WorkspaceScope } from "./server/storage.ts";
 import { nodeProvider, Workflows } from "./server/workflow.ts";
 
@@ -80,6 +83,27 @@ export default function contribute(server: PluginServerContext) {
       const { scope, run, node } = await scopeForAgent(agent);
       return { structuredContent: await knowledge.capture(scope,
         input.kind === "workflow_skill" ? { ...input, overwrite: false } : input, `run:${run.id}/node:${node.id}`) };
+    },
+  });
+  const teamTool = defineAgentTool({
+    name: "wf_team",
+    description: "Read actual workflow stage progress, retry counts, shared tasks, and the team inbox. Add or edit a task, or leave a message for the team or a node. These actions preserve the frozen workflow graph and do not start another turn.",
+    input: z.object({ runId: z.string().uuid().optional(), operation: teamOperation, taskOffset: z.number().int().min(0).max(250).default(0) }),
+    execute: async ({ runId, operation, taskOffset }, { agent, paseo }) => {
+      const identity = nodeIdentity.safeParse(agent.metadata[nodeMetadataKey]);
+      const scope = await workspaceScope(paseo, agent.workspaceId ?? "");
+      const id = identity.success ? identity.data.runId : runId;
+      if (!id) throw new Error("请提供运行 ID。");
+      const run = await workflows.getRun(scope, id);
+      if (!run || (!identity.success && run.parentId !== agent.id)) throw new Error("当前会话没有这个运行。");
+      const team = await workflows.team(scope, id, operation, identity.success ? agent : undefined);
+      const taskEnd = taskOffset + 30;
+      return { structuredContent: { tasks: team.tasks.slice(taskOffset, taskEnd).map((task) => ({ ...task, detail: task.detail.slice(0, 500) })),
+        nextTaskOffset: taskEnd < team.tasks.length ? taskEnd : null,
+        messages: team.messages.slice(-12),
+        stageProgress: run.nodes.map((node) => ({ id: node.id, status: node.status, attempts: node.attempts.length,
+          retriesUsed: Math.max(0, node.attempts.length - 1),
+          retryLimit: run.template.graph.nodes.find(({ id }) => id === node.id)?.data.retryLimit, issue: node.issue })) } };
     },
   });
 
@@ -180,6 +204,46 @@ export default function contribute(server: PluginServerContext) {
   }
 
   const dispatchTools = [
+    teamTool,
+    defineAgentTool({
+      name: "wf_plan_workflow",
+      description: "Create a workflow draft after discussing the scheme with the user. Search relevant workflow lessons and reusable roles first. Include the role, stage prompt, fixed dependencies and preassigned team tasks. Report the draft ID and leave review and execution to the user.",
+      input: z.object({ graph: graphSchema }),
+      execute: async ({ graph }, { agent, paseo }) => {
+        const { scope } = await dispatchContext(agent, paseo);
+        const draft = await workflows.writeTemplate(scope, { ...graph, source: { agentId: agent.id } }, undefined, undefined, true);
+        return { structuredContent: { id: draft.id, name: draft.graph.name, revision: draft.revision, draft: true } };
+      },
+    }),
+    defineAgentTool({
+      name: "wf_planning_context",
+      description: "Find reusable role revisions and lessons from prior workflow runs. Read before proposing a new workflow.",
+      input: z.object({ query: z.string().max(1000).optional() }),
+      execute: async ({ query }, { agent, paseo }) => {
+        const { scope } = await dispatchContext(agent, paseo);
+        const [roles, matches] = await Promise.all([listRoles(scope),
+          knowledge.recall(scope, { action: "recall", query, kind: "error_lesson", limit: 8 })]);
+        const recalled = query && !matches.hits?.length
+          ? await knowledge.recall(scope, { action: "recall", kind: "error_lesson", limit: 4 }) : matches;
+        const ids = recalled.hits?.map(({ id }) => id) ?? [];
+        const lessons = ids.length ? (await knowledge.recall(scope, { action: "read", ids })).entries : [];
+        return { structuredContent: { roles: roles.map(({ instructions, ...role }) => ({ ...role, summary: instructions.slice(0, 300) })),
+          lessons: lessons?.map(({ id, problem, rootCause, resolution }) => ({ id, problem: problem?.slice(0, 300),
+            rootCause: rootCause?.slice(0, 400), resolution: typeof resolution === "string" ? resolution.slice(0, 600) : undefined })) } };
+      },
+    }),
+    defineAgentTool({
+      name: "wf_control_workflow",
+      description: "Pause, resume, or retry a node in a workflow dispatched by this chat, as explicitly requested by the user. Managed acceptance and approvals are controlled from the workbench.",
+      input: z.object({ runId: z.string().uuid(), action: z.enum(["pause", "resume", "retry"]), nodeId: z.string().min(1).max(160).optional() }),
+      execute: async ({ runId, action, nodeId }, { agent, paseo }) => {
+        const { scope } = await dispatchContext(agent, paseo);
+        const current = await workflows.getRun(scope, runId);
+        if (!current || current.parentId !== agent.id || current.acceptance || current.callbackOnly) throw new Error("请在会话管理中控制此运行。");
+        const run = await workflows.control(scope, paseo, runId, action, nodeId);
+        return { structuredContent: { id: run.id, status: run.status } };
+      },
+    }),
     defineAgentTool({
       name: "wf_project_templates",
       description: "List the current project's and workspace's versioned Workflow Desk templates without opening the workbench.",
@@ -187,8 +251,8 @@ export default function contribute(server: PluginServerContext) {
       execute: async (_input, { agent, paseo }) => {
         const { scope, profile } = await dispatchContext(agent, paseo);
         const templates = [...(profile?.templates ?? []), ...(await workflows.listTemplates(scope))];
-        return { structuredContent: { project: profile?.name, templates: templates.map(({ id, revision, graph }) => ({
-          id, revision, name: graph.name, stages: graph.nodes.map(({ data }) => data.label),
+        return { structuredContent: { project: profile?.name, templates: templates.map(({ id, revision, graph, draft }) => ({
+          id, revision, name: graph.name, draft: Boolean(draft), stages: graph.nodes.map(({ data }) => data.label),
           managed: id === profile?.acceptance?.templateId, requiresArtifact: id === profile?.acceptance?.templateId && profile.acceptance.requiresArtifact,
           requiresApproval: graph.nodes.some(({ kind }) => kind === "approval" || kind === "pause"),
         })) } };
@@ -322,11 +386,10 @@ export default function contribute(server: PluginServerContext) {
       if (identity === undefined) {
         const { profile } = await readProject(scope.cwd);
         if (!profile) {
-          if (!(await workflows.listTemplates(scope)).length) return;
           void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
           return { ...request, tools: [...request.tools, ...dispatchTools], appendSystemPrompt: [
             ...(request.appendSystemPrompt ?? []),
-            "Start workspace workflows only on user request. Use wf_project_templates and wf_start_template to delegate, report the run ID, and wait for the outcome callback.",
+            "When asked to design a workflow, discuss the plan, consult wf_planning_context and save a draft with wf_plan_workflow. Start an approved workflow only on user request, then report the run ID and end the turn.",
           ] };
         }
         void observe(scope, paseo).catch((error) => console.error("workflow-desk: could not resume delegated workflows", error));
@@ -374,7 +437,7 @@ export default function contribute(server: PluginServerContext) {
         ...(instructions ? [instructions] : []),
         ...(role ? [role] : []),
       ],
-        tools: [...request.tools, recallTool, captureTool] };
+        tools: [...request.tools, recallTool, captureTool, teamTool] };
     }),
     server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       if (turnId && agent.workspaceId) {
@@ -436,7 +499,7 @@ export default function contribute(server: PluginServerContext) {
       callbackOnly: Boolean(profile?.callbackOnly),
       requiresArtifact: profile?.acceptance?.requiresArtifact,
       templates: templates.sort((a, b) => a.graph.name.localeCompare(b.graph.name)),
-      runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      runs: runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(({ team, ...run }) => run),
       jobs: work.map((job) => projectJob(job, runsById.get(job.runId))).sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
       batches: chatBatches,
       deliveries: outbox.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
@@ -486,6 +549,23 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(saveTemplate, async ({ workspaceId, graph, templateId, revision }, { paseo }) =>
     workflows.writeTemplate(await workspaceScope(paseo, workspaceId), graph, templateId, revision));
+  server.handle(createFlowDraft, async ({ workspaceId, agentId }, { paseo }) => {
+    const scope = await workspaceScope(paseo, workspaceId);
+    return workflows.writeTemplate(scope, await sessionDraft(scope, paseo, agentId, await workflows.listRuns(scope)), undefined, undefined, true);
+  });
+  server.handle(rolesList, async ({ workspaceId }, { paseo }) => listRoles(await workspaceScope(paseo, workspaceId)));
+  server.handle(roleSave, async ({ workspaceId, role, roleId, revision }, { paseo }) =>
+    saveRole(await workspaceScope(paseo, workspaceId), role, roleId, revision));
+  server.handle(runTeam, async ({ workspaceId, runId, operation }, { paseo }) =>
+    workflows.team(await workspaceScope(paseo, workspaceId), runId, operation));
+  server.handle(runLesson, async ({ workspaceId, runId, ...lesson }, { paseo }) => {
+    const scope = await workspaceScope(paseo, workspaceId);
+    const run = await workflows.getRun(scope, runId);
+    if (!run) throw new Error("当前工作区没有该运行。");
+    const evidence = run.nodes.flatMap((node) => node.evidence).slice(0, 12);
+    return knowledge.capture(scope, { kind: "error_lesson", ...lesson,
+      context: JSON.stringify({ runId, template: run.template.graph.name, revision: run.context?.revision, evidence }).slice(0, 4000) }, `run:${runId}`);
+  });
   server.handle(startRun, async ({ workspaceId, ...request }, { paseo }) =>
     startInWorkspace(await workspaceScope(paseo, workspaceId), paseo, request));
   server.handle(controlRun, async ({ workspaceId, runId, action, nodeId }, { paseo }) =>

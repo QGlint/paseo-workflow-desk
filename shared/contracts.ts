@@ -15,6 +15,10 @@ export const nodeSchema = z.object({
     label: z.string().max(200),
     systemPrompt: text.optional(),
     content: text.optional(),
+    prompt: z.string().max(8000).optional(),
+    reuseFrom: id.optional(),
+    teamId: id.optional(),
+    role: z.object({ id: uuid, revision: z.number().int().positive() }).optional(),
     command: id.optional(),
     args: z.array(z.string().max(4096)).max(64).optional(),
     retryLimit: z.number().int().min(0).max(20).optional(),
@@ -37,6 +41,24 @@ export const lineSchema = z.object({
   condition: z.object({ type: z.string().max(40), label: z.string().max(2000).optional() }).passthrough().optional(),
 }).passthrough();
 
+export const teamTaskSeed = z.object({
+  title: z.string().trim().min(1).max(160), detail: z.string().max(4000).default(""), nodeId: id.optional(),
+});
+const taskState = z.enum(["open", "doing", "done", "blocked"]);
+const teamTask = teamTaskSeed.extend({ id: uuid, status: taskState, revision: z.number().int().positive() });
+const teamMessage = z.object({ id: uuid, from: id, to: id.optional(), teamId: id.optional(),
+  text: z.string().trim().min(1).max(2000), sentAt: z.string() });
+export const teamOperation = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("status") }),
+  teamTaskSeed.extend({ action: z.literal("add"), id: uuid }),
+  z.object({ action: z.literal("edit"), id: uuid, revision: z.number().int().positive(),
+    status: taskState.optional(), title: teamTaskSeed.shape.title.optional(), detail: teamTaskSeed.shape.detail.optional() }),
+  z.object({ action: z.literal("message"), id: uuid, to: id.optional(), text: teamMessage.shape.text }),
+]);
+export const teamState = z.object({ tasks: z.array(teamTask).max(250), messages: z.array(teamMessage).max(1000) });
+export type TeamState = z.infer<typeof teamState>;
+export type TeamOperation = z.infer<typeof teamOperation>;
+
 export const graphSchema = z.object({
   id,
   name: z.string().trim().min(1).max(200),
@@ -46,9 +68,11 @@ export const graphSchema = z.object({
   inputs: z.array(z.string().max(512)).max(32).optional(),
   instructions: z.string().max(6000).optional(),
   delivery: z.enum(["automatic", "manual"]).optional(),
+  teams: z.array(z.object({ id, name: id, parentId: id.optional() })).max(24).optional(),
+  teamTasks: z.array(teamTaskSeed).max(80).optional(),
 }).passthrough();
 
-export const templateSchema = z.object({ id: uuid, revision: z.number().int().positive(), graph: graphSchema });
+export const templateSchema = z.object({ id: uuid, revision: z.number().int().positive(), graph: graphSchema, draft: z.literal(true).optional() });
 const nodeStatus = z.enum(["pending", "dispatching", "running", "passed", "failed", "skipped", "review", "approval", "canceled"]);
 export const modelSelectionSchema = z.object({ provider: id, model: id, thinking: id.optional() });
 export type ModelSelection = z.output<typeof modelSelectionSchema>;
@@ -162,7 +186,11 @@ export const runSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   nodes: z.array(runNodeSchema),
+  team: teamState.optional(),
 });
+const roleFields = z.object({ name: id, instructions: z.string().max(8000), model: modelSelectionSchema.optional() });
+export const roleSchema = roleFields.extend({ id: uuid, revision: z.number().int().positive() });
+export type Role = z.infer<typeof roleSchema>;
 
 
 export const externalProgressSchema = receiptSchema.pick({ pid: true, executionHost: true, startedAt: true }).required();
@@ -222,6 +250,20 @@ export const saveTemplate = defineRpc({
   name: "template.save",
   input: scope.extend({ templateId: uuid.optional(), revision: z.number().int().optional(), graph: graphSchema }),
   output: templateSchema,
+});
+export const createFlowDraft = defineRpc({
+  name: "template.from-session", input: scope.extend({ agentId: id }), output: templateSchema,
+});
+export const rolesList = defineRpc({ name: "roles.list", input: scope, output: z.array(roleSchema) });
+export const roleSave = defineRpc({
+  name: "roles.save", input: scope.extend({ role: roleFields, roleId: uuid.optional(), revision: z.number().int().positive().optional() }), output: roleSchema,
+});
+export const runTeam = defineRpc({
+  name: "run.team", input: scope.extend({ runId: uuid, operation: teamOperation }), output: teamState,
+});
+export const runLesson = defineRpc({
+  name: "run.lesson", input: scope.extend({ runId: uuid, problem: z.string().trim().min(1).max(4000),
+    rootCause: z.string().trim().min(1).max(4000), resolution: z.string().trim().min(1).max(8000) }), output: z.json(),
 });
 export const startRun = defineRpc({
   name: "run.start",

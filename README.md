@@ -10,7 +10,16 @@ Use Paseo 0.18.1 or later and a configured provider, such as Codex or CodeBuddy.
 paseo plugin add git:QGlint/paseo-workflow-desk
 ```
 
-Click **工作流台** in the workspace header or **画板** in the active chat's composer. The board opens on the same workspace. Its default view shows the primary chat and descendants as connected cards with live status, tool activity and brief results. Select a card to inspect it or open its native session. Same-host descendants in other workspaces remain visible under their parent. Use **启用流程控制** to choose and start a template. Managed runs use the same card canvas with their own dependency edges and node controls. Workspace knowledge is available under **知识库**.
+Click **看板** in the workspace header or the active chat's composer. Use **未完成**, **最近 10 个**, or **全部** to choose the workflows shown, and scroll over the board to zoom. Cards group native child sessions and managed runs with their subteams. Open the conversation, mark the card as read, or open its flow directly on the card. **会话管理** shows flow controls beside a status list for switching child sessions in the same panel. Use **知识库** to read workspace lessons and reference material.
+
+## Plan and run a workflow
+
+1. Discuss the project with a workspace agent. Ask it to use `wf_planning_context` to find saved roles and relevant lessons, then save the proposed graph with `wf_plan_workflow`. You can also use **草稿** on an ordinary conversation card to create an editable draft from its child sessions or its latest completed managed flow.
+2. Review the graph in **会话管理**. Set roles, model selection, stage-specific prompts, subteams, initial team tasks, and retry limits. You can pin a saved role revision and give successive stages different prompts in the same idle Agent session by setting `reuseFrom` to the direct upstream stage. Save the reviewed template and start it separately. A run keeps its graph and resolved role revisions through completion.
+3. Use the **团队** controls or `wf_team` to view node progress and retry counts, add or edit shared tasks, and leave messages for a subteam or a node. Tasks and messages stay with the run and appear in the next eligible stage's handoff. Messages themselves do not wake model sessions. The scheduler records actual node and gate results. The run owner can request pause, resume, or a retry of an eligible node with `wf_control_workflow`.
+4. After investigating a problem, record the cause and a concrete improvement under **记录复盘**. The lesson keeps a link to the run and its recorded evidence. The next planning conversation can retrieve it with `wf_planning_context`.
+
+Common workspace tools require Paseo tool injection and provider support. Guarded `callbackOnly` workers retain their isolated provider environment. Their run can still carry tasks, messages, results, and lessons in the panel.
 
 ## Run the example
 

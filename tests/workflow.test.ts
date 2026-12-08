@@ -17,6 +17,8 @@ import { Deliveries } from "../server/deliveries.ts";
 import { projectProfile } from "../server/projects.ts";
 import { saveDocument, type WorkspaceScope } from "../server/storage.ts";
 import { Workflows } from "../server/workflow.ts";
+import { saveRole } from "../server/roles.ts";
+import { changeTeam, initialTeam, teamView } from "../server/team.ts";
 
 const node = (id: string, kind: string, data: Partial<GraphNode["data"]> = {}): GraphNode => ({ id, kind, data: { label: id, ...data } });
 const link = (source: string, target: string, type?: "pass" | "fail") => ({
@@ -678,4 +680,78 @@ test("active native Codex callbacks can steer, while other recipients queue and 
   provider = "codebuddy-code";
   await request(randomUUID());
   assert.deepEqual(sent.map(({ activeTurnBehavior }) => activeTurnBehavior), ["steer", "queue", "queue"]);
+});
+
+test("planning drafts require approval and independently launched roles use the pinned revision", async (t) => {
+  const { scope, engine, paseo, created } = await setup(t);
+  const old = await saveRole(scope, { name: "Reviewer", instructions: "Original", model: { provider: "codebuddy-code", model: "minimax-m2.7" } });
+  await saveRole(scope, { name: old.name, instructions: "Revised", model: old.model }, old.id, old.revision);
+  const plan = graph([node("start", "start"), node("role", "agent", { role: { id: old.id, revision: 1 }, prompt: "Review this stage" }),
+    node("end", "end")], [link("start", "role"), link("role", "end")]);
+  const draft = await engine.writeTemplate(scope, plan, undefined, undefined, true);
+  const request = { runId: randomUUID(), templateId: draft.id, revision: draft.revision, parentId: null };
+  await assert.rejects(engine.start(scope, paseo, request, { maxConcurrent: 1, commands: {} }), /审核/);
+  const template = await engine.writeTemplate(scope, draft.graph, draft.id, draft.revision);
+  const run = await engine.start(scope, paseo, { ...request, revision: template.revision }, { maxConcurrent: 1, commands: {} });
+  await check(() => engine.getRun(scope, run.id), (current) => current?.nodes.find(({ id }) => id === "role")?.status === "running");
+  assert.equal(run.template.graph.nodes[1].data.systemPrompt, "Original");
+  assert.match(created[0].prompt, /Review this stage/);
+  assert.equal(created[0].parent, undefined);
+});
+
+test("shared tasks are versioned and group messages remain separate from node outcomes", async () => {
+  const plan = graph([node("start", "start"), node("a", "agent", { teamId: "left" }), node("b", "agent", { teamId: "right" }),
+    node("end", "end")], [link("start", "a"), link("start", "b"), link("a", "end"), link("b", "end")]);
+  plan.teams = [{ id: "left", name: "Develop" }, { id: "right", name: "Review" }];
+  plan.teamTasks = [{ title: "Work", detail: "", nodeId: "a" }];
+  const run = { template: { graph: plan }, status: "running", nodes: [{ id: "a", status: "running" }, { id: "b", status: "pending" }],
+    team: initialTeam(plan) } as Awaited<ReturnType<Workflows["start"]>>;
+  const task = run.team!.tasks[0];
+  changeTeam(run, { action: "edit", id: task.id, revision: 1, status: "done" }, "a");
+  assert.equal(task.revision, 2);
+  assert.equal(run.nodes[0].status, "running");
+  assert.throws(() => changeTeam(run, { action: "edit", id: task.id, revision: 1, status: "open" }, "a"), /变更/);
+  assert.throws(() => changeTeam(run, { action: "edit", id: task.id, revision: 2, status: "open" }, "b"), /自己/);
+  const message = { action: "message", id: randomUUID(), text: "Local result" } as const;
+  changeTeam(run, message, "a");
+  changeTeam(run, message, "a");
+  assert.equal(teamView(run, "a").messages.length, 1);
+  assert.equal(teamView(run, "b").messages.length, 0);
+  changeTeam(run, { action: "message", id: randomUUID(), to: "b", text: "Ready for review" }, "a");
+  assert.equal(teamView(run, "b").messages[0].text, "Ready for review");
+});
+
+test("a downstream stage uses the original agent and its own prompt", async (t) => {
+  const { engine, scope, paseo, created } = await setup(t);
+  let turn = "first-turn";
+  const sent: { id: string; content: string }[] = [];
+  const metadata: unknown[] = [];
+  paseo.agents.ref = (reference) => {
+    const id = typeof reference === "string" ? reference : reference.id;
+    return {
+      refresh: async () => ({ agent: { id, workspaceId: scope.id, status: "idle", provider: "codex", model: "gpt" } }),
+      timeline: { refetch: async () => ({ entries: [{ turnId: turn, item: { type: "assistant_message", text: '{"verdict":"pass","summary":"ok"}' } }] }) },
+      setMetadata: async (identity: unknown) => { metadata.push(identity); },
+      send: async (content: string) => { sent.push({ id, content }); },
+    } as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+  };
+  const plan = graph([node("start", "start"), node("a", "agent", { prompt: "Implement" }),
+    node("b", "agent", { reuseFrom: "a", prompt: "Review your original implementation" }), node("end", "end")],
+  [link("start", "a"), link("a", "b", "pass"), link("b", "end")]);
+  const template = await engine.writeTemplate(scope, plan);
+  const run = await engine.start(scope, paseo, { runId: randomUUID(), templateId: template.id, revision: 1, parentId: "parent" }, { maxConcurrent: 1, commands: {} });
+  const first = await check(() => engine.getRun(scope, run.id), (current) => current?.nodes.find(({ id }) => id === "a")?.status === "running");
+  const agentId = first!.nodes.find(({ id }) => id === "a")!.attempts[0].agentId!;
+  const identity = { workspaceId: scope.id, runId: run.id, nodeId: "a", attempt: 1 };
+  await engine.turnStarted(scope, identity, agentId, turn);
+  await engine.turnEnded(scope, paseo, identity, agentId, turn, "completed");
+  await check(() => engine.getRun(scope, run.id), (current) => current?.nodes.find(({ id }) => id === "b")?.status === "running");
+  assert.equal(created.length, 1);
+  assert.equal(sent[0].id, agentId);
+  assert.match(sent[0].content, /Review your original implementation/);
+  assert.deepEqual(metadata, [{ "workflow-desk.node": { ...identity, nodeId: "b" } }]);
+  turn = "second-turn";
+  await engine.turnStarted(scope, { ...identity, nodeId: "b" }, agentId, turn);
+  await engine.turnEnded(scope, paseo, { ...identity, nodeId: "b" }, agentId, turn, "completed");
+  await check(() => engine.getRun(scope, run.id), (current) => current?.status === "completed");
 });

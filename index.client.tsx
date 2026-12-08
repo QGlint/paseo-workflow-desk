@@ -6,7 +6,7 @@ import { Settings } from "./client/settings.tsx";
 
 export default function contribute(client: PluginClientContext) {
   const panel = client.addWorkspacePanel({
-    id: "workbench", title: "工作流台", icon: "Workflow", context: "workspace",
+    id: "workbench", title: "看板", icon: "Workflow", context: "workspace",
     locations: ["workspace", "explorer"], Component: Panel,
   });
   const settings = client.addSettingsScreen({ id: "tools", title: "执行配置", icon: "Settings2", Component: Settings });
@@ -33,8 +33,8 @@ export default function contribute(client: PluginClientContext) {
       id: `workbench-${++nextButtonId}`,
       workspaceId,
       button: {
-        title: "工作流台",
-        label: "工作流台",
+        title: "工作流看板",
+        label: "看板",
         icon: "Workflow",
         behavior: { kind: "action", onPress: () => client.openPanel("workbench", { workspaceId }) },
       },
@@ -79,7 +79,7 @@ export default function contribute(client: PluginClientContext) {
     pills.set(agent.id, client.addComposerPill({
       id: `session-workbench-${++nextButtonId}`, workspaceId, agentId: agent.id,
       button: {
-        title: "会话画板", label: "画板", icon: "Workflow",
+        title: "工作流看板", label: "看板", icon: "Workflow",
         behavior: { kind: "action", onPress: () => {
           selectWorkspaceAgent(client.paseo, workspaceId, agent.id);
           client.openPanel("workbench", { workspaceId });
