@@ -4,12 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { graphSchema, rolesList, roleSave, type Graph, type GraphLine, type GraphNode, type RunNode, type Role } from "../shared/contracts.ts";
 import { Action, Box, errorText, Field, Label, newId, Row, statusText } from "./ui.tsx";
+import { useWebDrag, type Point } from "./drag.ts";
 
 const CARD_WIDTH = 164;
 const CARD_HEIGHT = 84;
 const PADDING = 24;
 const kinds: Record<string, string> = { start: "启动", end: "结束", step: "阶段", agent: "角色", parent: "父角色", task: "上下文", command: "命令", external: "外部作业", join: "汇合门禁", approval: "人工审批", pause: "人工审批", proxy: "角色别名" };
-type Point = { x: number; y: number };
 type CanvasWheel = { deltaY: number; ctrlKey: boolean; metaKey: boolean; preventDefault(): void };
 type WheelTarget = {
   addEventListener(name: "wheel", listener: (event: CanvasWheel) => void, options: { passive: boolean }): void;
@@ -75,24 +75,29 @@ export function parseGraph(input: string): Graph {
 }
 
 export type CardDetail = { badge?: string; status?: RunNode["status"]; eyebrow?: string; summary?: string;
+  fold?: { count: number; collapsed: boolean; toggle(): void };
   actions?: { title: string; press(): void }[] };
-function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, onMove }: {
+function NodeCard({ theme, node, point, zoom, width, selected, status, card, onSelect, onMove, selectOnMove }: {
   theme: PluginSurfaceProps["theme"]; node: GraphNode; point: Point; zoom: number; selected: boolean;
-  status?: RunNode["status"]; card?: CardDetail; onSelect(): void; onMove?: (point: Point) => void;
+  width: number; status?: RunNode["status"]; card?: CardDetail; onSelect(): void; onMove?: (point: Point) => void; selectOnMove: boolean;
 }) {
   const [delta, setDelta] = useState({ x: 0, y: 0 });
-  const callbacks = useRef({ onSelect, onMove, point, zoom });
-  callbacks.current = { onSelect, onMove, point, zoom };
+  const element = useRef<View>(null);
+  const callbacks = useRef({ onSelect, onMove, point, zoom, selectOnMove });
+  callbacks.current = { onSelect, onMove, point, zoom, selectOnMove };
+  function beginDrag() { if (callbacks.current.selectOnMove) callbacks.current.onSelect(); }
+  function finishDrag(distance: Point | null) {
+    const { point, zoom, onMove } = callbacks.current;
+    if (distance) onMove?.({ x: Math.round(point.x + distance.x / zoom), y: Math.round(point.y + distance.y / zoom) });
+    setDelta({ x: 0, y: 0 });
+  }
+  useWebDrag(element, onMove ? { blocked: '[data-testid="workflow-card-action"]', start: beginDrag, move: setDelta, end: finishDrag } : undefined);
   const pan = useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponder: (_, gesture) => Boolean(callbacks.current.onMove)
       && Math.abs(gesture.dx) + Math.abs(gesture.dy) > 5,
-    onPanResponderGrant: () => callbacks.current.onSelect(),
+    onPanResponderGrant: beginDrag,
     onPanResponderMove: (_, gesture) => setDelta({ x: gesture.dx, y: gesture.dy }),
-    onPanResponderRelease: (_, gesture) => {
-      const { point, zoom, onMove } = callbacks.current;
-      onMove?.({ x: Math.round(point.x + gesture.dx / zoom), y: Math.round(point.y + gesture.dy / zoom) });
-      setDelta({ x: 0, y: 0 });
-    },
+    onPanResponderRelease: (_, gesture) => finishDrag({ x: gesture.dx, y: gesture.dy }),
     onPanResponderTerminate: () => setDelta({ x: 0, y: 0 }),
   }), []);
   const state = card?.status ?? status;
@@ -102,10 +107,11 @@ function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, 
       : state === "running" || state === "dispatching" ? theme.colors.accent : theme.colors.foregroundMuted;
   return (
     <View
-      {...pan.panHandlers}
+      ref={element} testID="workflow-graph-card"
+      {...(Platform.OS === "web" ? {} : pan.panHandlers)}
       style={{
         position: "absolute", left: point.x * zoom + delta.x, top: point.y * zoom + delta.y,
-        width: CARD_WIDTH * zoom, height: CARD_HEIGHT * zoom, borderRadius: 7,
+        width: width * zoom, height: CARD_HEIGHT * zoom, borderRadius: 7,
         borderWidth: selected ? 2 : 1, borderColor: selected ? theme.colors.accent : theme.colors.border,
         borderLeftWidth: card?.actions?.length ? 3 : undefined, borderLeftColor: card?.actions?.length ? statusColor : undefined,
         backgroundColor: theme.colors.surface1, zIndex: selected ? 2 : 1,
@@ -114,7 +120,7 @@ function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, 
       <Pressable accessibilityRole="button" accessibilityLabel={badge ? `${node.data.label} · ${badge}` : node.data.label}
         accessibilityState={{ selected }} onPress={onSelect}
         style={{ flex: 1, paddingHorizontal: 9 * zoom, paddingVertical: 7 * zoom, justifyContent: "center", gap: 4 * zoom, overflow: "hidden" }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 * zoom }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 * zoom, paddingRight: card?.fold ? 31 * zoom : 0 }}>
           {badge && <View style={{ width: 5 * zoom, height: 5 * zoom, borderRadius: 4, backgroundColor: statusColor }} />}
           <Text numberOfLines={1} style={{ color: badge ? statusColor : theme.colors.foregroundMuted, fontSize: 11 * zoom, fontWeight: "600", flexShrink: 0 }}>
             {badge ?? (kinds[node.kind] ?? node.kind)}
@@ -125,10 +131,15 @@ function NodeCard({ theme, node, point, zoom, selected, status, card, onSelect, 
         {card?.summary && <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11 * zoom }}>{card.summary}</Text>}
       </Pressable>
       {!!card?.actions?.length && <View style={{ flexDirection: "row", paddingHorizontal: 7 * zoom, paddingBottom: 5 * zoom, gap: 6 * zoom }}>
-        {card.actions.map(({ title, press }) => <Pressable key={title} accessibilityRole="button" accessibilityLabel={`${node.data.label} · ${title}`} onPress={press}>
+        {card.actions.map(({ title, press }) => <Pressable key={title} testID="workflow-card-action" accessibilityRole="button" accessibilityLabel={`${node.data.label} · ${title}`} onPress={press}>
           <Text style={{ color: theme.colors.accent, fontSize: 10 * zoom, fontWeight: "600" }}>{title}</Text>
         </Pressable>)}
       </View>}
+      {card?.fold && <Pressable testID="workflow-card-action" accessibilityRole="button" accessibilityState={{ expanded: !card.fold.collapsed }}
+        accessibilityLabel={`${node.data.label} · ${card.fold.collapsed ? "展开" : "折叠"}子流程`} onPress={card.fold.toggle}
+        style={{ position: "absolute", top: 3 * zoom, right: 3 * zoom, padding: 4 * zoom, borderRadius: 4, backgroundColor: theme.colors.surface2 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 10 * zoom }}>{card.fold.collapsed ? "▸" : "▾"} {card.fold.count}</Text>
+      </Pressable>}
     </View>
   );
 }
@@ -141,6 +152,21 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
   const [viewportWidth, setViewportWidth] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const viewport = useRef<View>(null);
+  const panArea = useRef<View>(null);
+  const horizontal = useRef<ScrollView>(null);
+  const vertical = useRef<ScrollView>(null);
+  const scrollOrigin = useRef<Point>({ x: 0, y: 0 });
+  const scrollNode = (view: ScrollView | null) => view?.getScrollableNode() as unknown as HTMLElement | undefined;
+  useWebDrag(panArea, {
+    blocked: '[data-testid="workflow-graph-card"], [role="button"]',
+    start: () => { scrollOrigin.current = { x: scrollNode(horizontal.current)?.scrollLeft ?? 0, y: scrollNode(vertical.current)?.scrollTop ?? 0 }; },
+    move: ({ x, y }) => {
+      const across = scrollNode(horizontal.current), down = scrollNode(vertical.current);
+      if (across) across.scrollLeft = scrollOrigin.current.x - x;
+      if (down) down.scrollTop = scrollOrigin.current.y - y;
+    },
+  });
+  const cardWidth = fill ? 190 : CARD_WIDTH;
   const positions = graph.nodes.map(nodePosition);
   const origin = {
     x: Math.min(...positions.map((point) => point.x), ...(move || !positions.length ? [0] : [])) - PADDING,
@@ -149,9 +175,9 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
   const plotted = new Map(graph.nodes.map((node, index) => [node.id, {
     x: positions[index].x - origin.x, y: positions[index].y - origin.y,
   }]));
-  const width = Math.max(move ? 580 : 260, ...positions.map((point) => point.x - origin.x + CARD_WIDTH + PADDING));
+  const width = Math.max(move && !fill ? 580 : 260, ...positions.map((point) => point.x - origin.x + cardWidth + PADDING));
   const height = Math.max(245, ...positions.map((point) => point.y - origin.y + CARD_HEIGHT + PADDING));
-  const fit = !move && viewportWidth ? Math.max(.62, Math.min(1, (viewportWidth - 3) / width)) : 1;
+  const fit = (!move || fill) && viewportWidth ? Math.max(.62, Math.min(1, (viewportWidth - 3) / width)) : 1;
   const zoom = manualZoom ?? fit;
   useEffect(() => {
     if (Platform.OS !== "web" || !viewport.current) return;
@@ -174,23 +200,34 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
         <Label theme={theme} muted>{Math.round(zoom * 100)}%</Label>
         <Action theme={theme} title="放大" onPress={() => setManualZoom(Math.min(1.6, zoom + .15))} />
       </Row>}
-      <ScrollView horizontal nestedScrollEnabled style={{ flex: fill ? 1 : undefined, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
-        <ScrollView nestedScrollEnabled style={{ height: fill ? Math.max(1, viewportHeight - 2) : Math.min(440, Math.max(250, height * zoom)), width: width * zoom }}>
+      <View ref={panArea} testID="workflow-canvas" style={{ flex: fill ? 1 : undefined, minHeight: 0 }}>
+      <ScrollView ref={horizontal} horizontal nestedScrollEnabled style={{ flex: fill ? 1 : undefined, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
+        <ScrollView ref={vertical} nestedScrollEnabled style={{ height: fill ? Math.max(1, viewportHeight - 2) : Math.min(440, Math.max(250, height * zoom)), width: Math.max(viewportWidth - 2, width * zoom) }}>
           <View style={{ width: width * zoom, height: height * zoom }}>
             {graph.lines.map((edge) => {
               const from = plotted.get(edge.source), to = plotted.get(edge.target);
               if (!from || !to) return null;
               const vertical = Math.abs(to.y - from.y) > Math.abs(to.x - from.x);
               const forward = vertical ? to.y >= from.y : to.x >= from.x;
-              const x = (from.x + (vertical ? CARD_WIDTH / 2 : forward ? CARD_WIDTH : 0)) * zoom;
+              const x = (from.x + (vertical ? cardWidth / 2 : forward ? cardWidth : 0)) * zoom;
               const y = (from.y + (vertical ? forward ? CARD_HEIGHT : 0 : CARD_HEIGHT / 2)) * zoom;
-              const targetX = (to.x + (vertical ? CARD_WIDTH / 2 : forward ? 0 : CARD_WIDTH)) * zoom;
+              const targetX = (to.x + (vertical ? cardWidth / 2 : forward ? 0 : cardWidth)) * zoom;
               const targetY = (to.y + (vertical ? forward ? 0 : CARD_HEIGHT : CARD_HEIGHT / 2)) * zoom;
               const dx = targetX - x;
               const dy = targetY - y;
               const length = Math.hypot(dx, dy);
               const angle = Math.atan2(dy, dx);
               const grouping = edge.sourceHandle === "group-out";
+              if (fill && grouping && to.y >= from.y + CARD_HEIGHT + 12) {
+                const left = (from.x + cardWidth / 2) * zoom, right = (to.x + cardWidth / 2) * zoom;
+                const top = (from.y + CARD_HEIGHT) * zoom, bottom = to.y * zoom;
+                const rail = bottom - 12 * zoom;
+                return <View pointerEvents="none" key={edge.id} style={{ position: "absolute", left: 0, top: 0 }}>
+                  <View style={{ position: "absolute", left, top, width: 1, height: rail - top, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
+                  <View style={{ position: "absolute", left: Math.min(left, right), top: rail, width: Math.abs(left - right), height: 1, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
+                  <View style={{ position: "absolute", left: right, top: rail, width: 1, height: bottom - rail, backgroundColor: theme.colors.foregroundMuted, opacity: .48 }} />
+                </View>;
+              }
               const color = grouping ? theme.colors.border : edge.condition?.type === "fail" ? theme.colors.statusDanger :
                 edge.condition?.type === "pass" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
               return <View pointerEvents="none" key={edge.id} style={{
@@ -202,13 +239,14 @@ export function GraphCanvas({ theme, graph, selected, select, move, states, card
             {graph.nodes.map((node) => {
               const stateId = node.kind === "proxy" ? node.proxySourceId ?? node.id : node.id;
               return <NodeCard key={node.id} theme={theme} node={node} point={plotted.get(node.id)!}
-                zoom={zoom} selected={stateId === selected} status={states?.get(stateId)} card={cards?.get(stateId)}
+                zoom={zoom} width={cardWidth} selected={stateId === selected} status={states?.get(stateId)} card={cards?.get(stateId)} selectOnMove={!fill}
                 onSelect={() => select(move ? node.id : stateId)}
                 onMove={move ? (point) => move(node.id, { x: point.x + origin.x, y: point.y + origin.y }) : undefined} />;
             })}
           </View>
         </ScrollView>
       </ScrollView>
+      </View>
     </View>
   );
 }

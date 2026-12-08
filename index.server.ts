@@ -179,6 +179,7 @@ export default function contribute(server: PluginServerContext) {
     }
     if (profile && template && profile.acceptance?.templateId === template.id) {
       if (options.revision !== template.revision) throw new Error("受管模板版本已经变化。");
+      if (!options.parentId && template.graph.nodes.some(isAgent)) throw new Error("启动包含执行代理的流程前，请选择派发父代理。");
       if (options.parentId) {
         const agent = (await paseo.agents.ref(options.parentId).refresh())?.agent;
         if (!agent || agent.archivedAt || agent.workspaceId !== scope.id) throw new Error("请选择当前工作区的回调会话。");

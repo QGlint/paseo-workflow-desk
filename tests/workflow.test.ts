@@ -682,7 +682,7 @@ test("active native Codex callbacks can steer, while other recipients queue and 
   assert.deepEqual(sent.map(({ activeTurnBehavior }) => activeTurnBehavior), ["steer", "queue", "queue"]);
 });
 
-test("planning drafts require approval and independently launched roles use the pinned revision", async (t) => {
+test("planning drafts require approval and launch pinned roles under the dispatch parent", async (t) => {
   const { scope, engine, paseo, created } = await setup(t);
   const old = await saveRole(scope, { name: "Reviewer", instructions: "Original", model: { provider: "codebuddy-code", model: "minimax-m2.7" } });
   await saveRole(scope, { name: old.name, instructions: "Revised", model: old.model }, old.id, old.revision);
@@ -692,11 +692,12 @@ test("planning drafts require approval and independently launched roles use the 
   const request = { runId: randomUUID(), templateId: draft.id, revision: draft.revision, parentId: null };
   await assert.rejects(engine.start(scope, paseo, request, { maxConcurrent: 1, commands: {} }), /审核/);
   const template = await engine.writeTemplate(scope, draft.graph, draft.id, draft.revision);
-  const run = await engine.start(scope, paseo, { ...request, revision: template.revision }, { maxConcurrent: 1, commands: {} });
+  await assert.rejects(engine.start(scope, paseo, { ...request, revision: template.revision }, { maxConcurrent: 1, commands: {} }), /派发父代理/);
+  const run = await engine.start(scope, paseo, { ...request, revision: template.revision, parentId: "parent" }, { maxConcurrent: 1, commands: {} });
   await check(() => engine.getRun(scope, run.id), (current) => current?.nodes.find(({ id }) => id === "role")?.status === "running");
   assert.equal(run.template.graph.nodes[1].data.systemPrompt, "Original");
   assert.match(created[0].prompt, /Review this stage/);
-  assert.equal(created[0].parent, undefined);
+  assert.equal(created[0].parent, "parent");
 });
 
 test("shared tasks are versioned and group messages remain separate from node outcomes", async () => {

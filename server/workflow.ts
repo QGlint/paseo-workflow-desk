@@ -165,6 +165,7 @@ export class Workflows {
       if (saved.draft) throw new Error("请先在模板编辑器审核并保存草稿。");
       const template = { ...saved, graph: await applyRoles(scope, saved.graph) };
       validateRunnableGraph(template.graph);
+      if (!options.parentId && template.graph.nodes.some(isAgent)) throw new Error("启动包含执行代理的流程前，请选择派发父代理。");
       if (options.callbackOnly && template.graph.nodes.some(({ data }) => data.reuseFrom)) {
         throw new Error("隔离执行节点须使用独立会话。");
       }
