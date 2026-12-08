@@ -207,11 +207,12 @@ export default function contribute(server: PluginServerContext) {
     teamTool,
     defineAgentTool({
       name: "wf_plan_workflow",
-      description: "Create a workflow draft after discussing the scheme with the user. Search relevant workflow lessons and reusable roles first. Include the role, stage prompt, fixed dependencies and preassigned team tasks. Report the draft ID and leave review and execution to the user.",
-      input: z.object({ graph: graphSchema }),
-      execute: async ({ graph }, { agent, paseo }) => {
+      description: "Save a draft for user review after discussing a plan and reading wf_planning_context. Pass a graph with id, name, nodes [{id,kind,data:{label}}] and lines [{id,source,target,sourceHandle:'flow-out',targetHandle:'flow-in'}]. Use start, agent, external, approval or end as appropriate. Node data may set prompt, role {id,revision}, provider, model, teamId, reuseFrom and retryLimit. The graph may include teams [{id,name,parentId?}] and teamTasks [{title,detail,nodeId?}]. Return the draft ID and leave execution to the user.",
+      input: z.object({ graph: z.record(z.string(), z.unknown()).optional(), graphJson: z.string().max(500_000).optional() }),
+      execute: async ({ graph, graphJson }, { agent, paseo }) => {
         const { scope } = await dispatchContext(agent, paseo);
-        const draft = await workflows.writeTemplate(scope, { ...graph, source: { agentId: agent.id } }, undefined, undefined, true);
+        const design = graphSchema.parse(graph ?? (graphJson ? JSON.parse(graphJson) : undefined));
+        const draft = await workflows.writeTemplate(scope, { ...design, source: { agentId: agent.id } }, undefined, undefined, true);
         return { structuredContent: { id: draft.id, name: draft.graph.name, revision: draft.revision, draft: true } };
       },
     }),
